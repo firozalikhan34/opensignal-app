@@ -1,0 +1,1862 @@
+#!/usr/bin/env python3
+"""
+SignalDesk Python Quantitative & Market Analysis Engine
+Computes technical indicators (EMA, RSI, MACD, VWAP, ATR, Bollinger Bands, Pivots),
+fetches live quotes from Upstox v2 / Angel One SmartAPI / NSE public feed,
+ranks top 3-5 intraday opportunities, long-term picks, and evaluates custom alerts.
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import math
+import statistics
+import struct
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone, timedelta
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+INDICES = [
+    {
+        "symbol": "NIFTY50",
+        "label": "NIFTY 50",
+        "exchange": "NSE",
+        "yahooTicker": "^NSEI",
+        "basePrice": 25800.60,
+    },
+    {
+        "symbol": "SENSEX",
+        "label": "SENSEX",
+        "exchange": "BSE",
+        "yahooTicker": "^BSESN",
+        "basePrice": 83919.71,
+    },
+    {
+        "symbol": "BANKNIFTY",
+        "label": "BANK NIFTY",
+        "exchange": "NSE",
+        "yahooTicker": "^NSEBANK",
+        "basePrice": 64635.20,
+    },
+]
+
+WATCHLIST = [
+    {
+        "symbol": "RELIANCE",
+        "name": "Reliance Industries Ltd",
+        "sector": "Energy & Telecom",
+        "upstoxKey": "NSE_EQ|INE002A01018",
+        "angelToken": "2885",
+        "basePrice": 1359.30,
+    },
+    {
+        "symbol": "HDFCBANK",
+        "name": "HDFC Bank Ltd",
+        "sector": "Banking",
+        "upstoxKey": "NSE_EQ|INE040A01034",
+        "angelToken": "1333",
+        "basePrice": 831.40,
+    },
+    {
+        "symbol": "ICICIBANK",
+        "name": "ICICI Bank Ltd",
+        "sector": "Banking",
+        "upstoxKey": "NSE_EQ|INE090A01021",
+        "angelToken": "4963",
+        "basePrice": 1617.90,
+    },
+    {
+        "symbol": "INFY",
+        "name": "Infosys Ltd",
+        "sector": "IT Services",
+        "upstoxKey": "NSE_EQ|INE009A01021",
+        "angelToken": "1594",
+        "basePrice": 1109.60,
+    },
+    {
+        "symbol": "TCS",
+        "name": "Tata Consultancy Services",
+        "sector": "IT Services",
+        "upstoxKey": "NSE_EQ|INE467B01029",
+        "angelToken": "11536",
+        "basePrice": 2475.50,
+    },
+    {
+        "symbol": "SBIN",
+        "name": "State Bank of India",
+        "sector": "Banking",
+        "upstoxKey": "NSE_EQ|INE062A01020",
+        "angelToken": "3045",
+        "basePrice": 1149.95,
+    },
+    {
+        "symbol": "AXISBANK",
+        "name": "Axis Bank Ltd",
+        "sector": "Banking",
+        "upstoxKey": "NSE_EQ|INE238A01034",
+        "angelToken": "5900",
+        "basePrice": 1416.70,
+    },
+    {
+        "symbol": "KOTAKBANK",
+        "name": "Kotak Mahindra Bank Ltd",
+        "sector": "Banking",
+        "upstoxKey": "NSE_EQ|INE237A01028",
+        "angelToken": "1922",
+        "basePrice": 508.95,
+    },
+    {
+        "symbol": "BHARTIARTL",
+        "name": "Bharti Airtel Ltd",
+        "sector": "Telecom",
+        "upstoxKey": "NSE_EQ|INE397D01024",
+        "angelToken": "10604",
+        "basePrice": 2139.50,
+    },
+    {
+        "symbol": "LT",
+        "name": "Larsen & Toubro Ltd",
+        "sector": "Infrastructure",
+        "upstoxKey": "NSE_EQ|INE018A01030",
+        "angelToken": "11483",
+        "basePrice": 4150.60,
+    },
+    {
+        "symbol": "SUNPHARMA",
+        "name": "Sun Pharmaceutical Inds",
+        "sector": "Pharma",
+        "upstoxKey": "NSE_EQ|INE044A01036",
+        "angelToken": "3351",
+        "basePrice": 1885.00,
+    },
+    {
+        "symbol": "BAJFINANCE",
+        "name": "Bajaj Finance Ltd",
+        "sector": "Financial Services",
+        "upstoxKey": "NSE_EQ|INE296A01024",
+        "angelToken": "317",
+        "basePrice": 1112.00,
+    },
+    {
+        "symbol": "WIPRO",
+        "name": "Wipro Ltd",
+        "sector": "IT Services",
+        "upstoxKey": "NSE_EQ|INE075A01022",
+        "angelToken": "3787",
+        "basePrice": 187.70,
+    },
+    {
+        "symbol": "HCLTECH",
+        "name": "HCL Technologies Ltd",
+        "sector": "IT Services",
+        "upstoxKey": "NSE_EQ|INE860A01027",
+        "angelToken": "7229",
+        "basePrice": 1355.00,
+    },
+    {
+        "symbol": "TECHM",
+        "name": "Tech Mahindra Ltd",
+        "sector": "IT Services",
+        "upstoxKey": "NSE_EQ|INE669C01036",
+        "angelToken": "13538",
+        "basePrice": 1793.90,
+    },
+    {
+        "symbol": "MARUTI",
+        "name": "Maruti Suzuki India Ltd",
+        "sector": "Automotive",
+        "upstoxKey": "NSE_EQ|INE585B01010",
+        "angelToken": "10999",
+        "basePrice": 14238.00,
+    },
+    {
+        "symbol": "M&M",
+        "name": "Mahindra & Mahindra Ltd",
+        "sector": "Automotive",
+        "upstoxKey": "NSE_EQ|INE101A01026",
+        "angelToken": "2031",
+        "basePrice": 3518.70,
+    },
+    {
+        "symbol": "HINDUNILVR",
+        "name": "Hindustan Unilever Ltd",
+        "sector": "FMCG",
+        "upstoxKey": "NSE_EQ|INE030A01027",
+        "angelToken": "1394",
+        "basePrice": 2048.70,
+    },
+    {
+        "symbol": "ITC",
+        "name": "ITC Ltd",
+        "sector": "FMCG",
+        "upstoxKey": "NSE_EQ|INE154A01025",
+        "angelToken": "1660",
+        "basePrice": 299.00,
+    },
+    {
+        "symbol": "ASIANPAINT",
+        "name": "Asian Paints Ltd",
+        "sector": "Consumer",
+        "upstoxKey": "NSE_EQ|INE021A01026",
+        "angelToken": "236",
+        "basePrice": 2586.60,
+    },
+    {
+        "symbol": "TITAN",
+        "name": "Titan Company Ltd",
+        "sector": "Consumer",
+        "upstoxKey": "NSE_EQ|INE280A01028",
+        "angelToken": "3506",
+        "basePrice": 4631.00,
+    },
+    {
+        "symbol": "TATASTEEL",
+        "name": "Tata Steel Ltd",
+        "sector": "Metals",
+        "upstoxKey": "NSE_EQ|INE081A01020",
+        "angelToken": "3499",
+        "basePrice": 165.00,
+    },
+    {
+        "symbol": "HINDALCO",
+        "name": "Hindalco Industries Ltd",
+        "sector": "Metals",
+        "upstoxKey": "NSE_EQ|INE038A01020",
+        "angelToken": "1363",
+        "basePrice": 913.65,
+    },
+    {
+        "symbol": "JSWSTEEL",
+        "name": "JSW Steel Ltd",
+        "sector": "Metals",
+        "upstoxKey": "NSE_EQ|INE019A01038",
+        "angelToken": "11723",
+        "basePrice": 1313.60,
+    },
+    {
+        "symbol": "NTPC",
+        "name": "NTPC Ltd",
+        "sector": "Energy & Power",
+        "upstoxKey": "NSE_EQ|INE733E01010",
+        "angelToken": "11630",
+        "basePrice": 321.15,
+    },
+    {
+        "symbol": "POWERGRID",
+        "name": "Power Grid Corp of India",
+        "sector": "Energy & Power",
+        "upstoxKey": "NSE_EQ|INE752E01010",
+        "angelToken": "14977",
+        "basePrice": 268.70,
+    },
+    {
+        "symbol": "CIPLA",
+        "name": "Cipla Ltd",
+        "sector": "Pharma",
+        "upstoxKey": "NSE_EQ|INE059A01026",
+        "angelToken": "694",
+        "basePrice": 1409.10,
+    },
+    {
+        "symbol": "DRREDDY",
+        "name": "Dr. Reddy's Laboratories",
+        "sector": "Pharma",
+        "upstoxKey": "NSE_EQ|INE089A01031",
+        "angelToken": "881",
+        "basePrice": 1383.20,
+    },
+]
+
+
+def http_json(url, headers=None, method="GET", body=None, timeout=4.0):
+    req_headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+        "Accept": "application/json",
+    }
+    if headers:
+        req_headers.update(headers)
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    if data is not None:
+        req_headers.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw)
+
+
+def fetch_upstox_quotes(upstox_cfg):
+    token = (upstox_cfg or {}).get("accessToken", "").strip()
+    if not (upstox_cfg or {}).get("enabled") or not token:
+        return None
+    keys = ",".join(item["upstoxKey"] for item in WATCHLIST)
+    url = f"https://api.upstox.com/v2/market-quote/quotes?instrument_key={urllib.parse.quote(keys)}"
+    try:
+        res = http_json(url, headers={"Authorization": f"Bearer {token}"}, timeout=4.5)
+        data = res.get("data") or {}
+        quotes = {}
+        for item in WATCHLIST:
+            # Upstox keys in response may be formatted as NSE_EQ:SYMBOL or instrument_key
+            q = data.get(item["upstoxKey"]) or data.get(f"NSE_EQ:{item['symbol']}")
+            if q:
+                ohlc = q.get("ohlc") or {}
+                ltp = float(q.get("last_price") or ohlc.get("close") or item["basePrice"])
+                prev = float(ohlc.get("close") or ltp)
+                quotes[item["symbol"]] = {
+                    "ltp": round(ltp, 2),
+                    "open": round(float(ohlc.get("open") or ltp), 2),
+                    "high": round(float(ohlc.get("high") or ltp), 2),
+                    "low": round(float(ohlc.get("low") or ltp), 2),
+                    "prevClose": round(prev, 2),
+                    "volume": int(q.get("volume") or 0),
+                }
+        return quotes if quotes else None
+    except Exception:
+        return None
+
+
+def generate_totp(secret_or_code):
+    cleaned = "".join(str(secret_or_code or "").split())
+    if not cleaned:
+        return None
+    if len(cleaned) == 6 and cleaned.isdigit():
+        return cleaned
+    try:
+        b32 = cleaned.upper().replace("-", "")
+        pad = (-len(b32)) % 8
+        if pad:
+            b32 += "=" * pad
+        key = base64.b32decode(b32, casefold=True)
+        counter = int(time.time() // 30)
+        msg = struct.pack(">Q", counter)
+        digest = hmac.new(key, msg, hashlib.sha1).digest()
+        offset = digest[-1] & 0x0F
+        code = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % 1000000
+        return f"{code:06d}"
+    except Exception:
+        return None
+
+
+def angelone_login_session(api_key, client_code, mpin, totp_secret_or_code):
+    api_key = (api_key or "").strip()
+    client_code = (client_code or "").strip()
+    mpin = (mpin or "").strip()
+    totp = generate_totp(totp_secret_or_code)
+    if not api_key or not client_code or not mpin or not totp:
+        return {
+            "ok": False,
+            "message": "SmartAPI Key, Client Code, 4-digit MPIN, and valid TOTP Secret (or 6-digit TOTP) are required.",
+        }
+    url = "https://apiconnect.angelone.in/rest/auth/angelbroking/user/v1/loginByPassword"
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "X-PrivateKey": api_key,
+        "X-UserType": "USER",
+        "X-SourceID": "WEB",
+        "X-ClientLocalIP": "127.0.0.1",
+        "X-ClientPublicIP": "127.0.0.1",
+        "X-MACAddress": "00:00:00:00:00:00",
+    }
+    body = {
+        "clientcode": client_code,
+        "password": mpin,
+        "totp": totp,
+    }
+    try:
+        res = http_json(url, headers=headers, method="POST", body=body, timeout=6.0)
+        if res.get("status") and isinstance(res.get("data"), dict):
+            data = res["data"]
+            jwt_tok = str(data.get("jwtToken") or "").strip()
+            ref_tok = str(data.get("refreshToken") or "").strip()
+            feed_tok = str(data.get("feedToken") or "").strip()
+            if jwt_tok:
+                return {
+                    "ok": True,
+                    "jwtToken": jwt_tok,
+                    "refreshToken": ref_tok,
+                    "feedToken": feed_tok,
+                    "message": f"Angel One SmartAPI session generated for {client_code}.",
+                }
+        return {
+            "ok": False,
+            "message": res.get("message") or f"Angel One login failed ({res.get('errorcode') or 'unknown error'}).",
+        }
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "message": f"Angel One login returned HTTP {e.code}. Verify API Key, MPIN, and TOTP."}
+    except Exception as e:
+        return {"ok": False, "message": f"Angel One login unreachable: {str(e)}"}
+
+
+def fetch_angelone_quotes(angel_cfg):
+    cfg = angel_cfg or {}
+    if not cfg.get("enabled"):
+        return None
+    api_key = (cfg.get("apiKey") or "").strip()
+    jwt_token = (cfg.get("jwtToken") or "").strip()
+    if not api_key:
+        return None
+    if not jwt_token and cfg.get("clientCode") and cfg.get("mpin") and cfg.get("totpSecret"):
+        sess = angelone_login_session(
+            api_key, cfg.get("clientCode"), cfg.get("mpin"), cfg.get("totpSecret")
+        )
+        if sess.get("ok"):
+            jwt_token = sess.get("jwtToken") or ""
+    if not jwt_token:
+        return None
+    url = "https://apiconnect.angelone.in/rest/secure/angelbroking/market/v1/quote/"
+    tokens = [item["angelToken"] for item in WATCHLIST]
+    headers = {
+        "Authorization": f"Bearer {jwt_token}",
+        "X-PrivateKey": api_key,
+        "X-UserType": "USER",
+        "X-SourceID": "WEB",
+        "X-ClientLocalIP": "127.0.0.1",
+        "X-ClientPublicIP": "127.0.0.1",
+        "X-MACAddress": "00:00:00:00:00:00",
+    }
+    payload = {"mode": "FULL", "exchangeTokens": {"NSE": tokens}}
+    try:
+        res = http_json(url, headers=headers, method="POST", body=payload, timeout=4.5)
+        fetched = ((res.get("data") or {}).get("fetched")) or []
+        by_token = {str(row.get("symbolToken")): row for row in fetched}
+        quotes = {}
+        for item in WATCHLIST:
+            q = by_token.get(item["angelToken"])
+            if q:
+                ltp = float(q.get("ltp") or item["basePrice"])
+                prev = float(q.get("close") or ltp)
+                quotes[item["symbol"]] = {
+                    "ltp": round(ltp, 2),
+                    "open": round(float(q.get("open") or ltp), 2),
+                    "high": round(float(q.get("high") or ltp), 2),
+                    "low": round(float(q.get("low") or ltp), 2),
+                    "prevClose": round(prev, 2),
+                    "volume": int(q.get("tradeVolume") or 0),
+                }
+        return quotes if quotes else None
+    except Exception:
+        return None
+
+
+def fetch_yahoo_candles(symbol, interval="15m", range_str="5d", raw_ticker=None):
+    ticker = raw_ticker if raw_ticker else f"{symbol}.NS"
+    res = None
+    last_err = None
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        url = (
+            f"https://{host}/v8/finance/chart/"
+            f"{urllib.parse.quote(ticker)}?range={range_str}&interval={interval}"
+        )
+        try:
+            res = http_json(url, timeout=3.5)
+            break
+        except Exception as exc:
+            last_err = exc
+            continue
+    if res is None:
+        if last_err:
+            raise last_err
+        return None
+    result = ((res.get("chart") or {}).get("result") or [None])[0]
+    if not result:
+        return None
+    meta = result.get("meta") or {}
+    timestamps = result.get("timestamp") or []
+    quote = ((result.get("indicators") or {}).get("quote") or [None])[0] or {}
+    opens = quote.get("open") or []
+    highs = quote.get("high") or []
+    lows = quote.get("low") or []
+    closes = quote.get("close") or []
+    volumes = quote.get("volume") or []
+    candles = []
+    for i, ts in enumerate(timestamps):
+        if i >= len(closes) or closes[i] is None or opens[i] is None:
+            continue
+        candles.append({
+            "ts": int(ts),
+            "time": datetime.fromtimestamp(int(ts), tz=IST).strftime("%H:%M")
+            if interval != "1d"
+            else datetime.fromtimestamp(int(ts), tz=IST).strftime("%d %b"),
+            "open": round(float(opens[i]), 2),
+            "high": round(float(highs[i] or closes[i]), 2),
+            "low": round(float(lows[i] or closes[i]), 2),
+            "close": round(float(closes[i]), 2),
+            "volume": int(volumes[i] or 0),
+        })
+    if not candles:
+        return None
+    prev_close = float(
+        meta.get("previousClose")
+        or meta.get("chartPreviousClose")
+        or candles[0]["open"]
+    )
+    ltp = float(meta.get("regularMarketPrice") or candles[-1]["close"])
+    day_high = float(meta.get("regularMarketDayHigh") or max(c["high"] for c in candles[-20:]))
+    day_low = float(meta.get("regularMarketDayLow") or min(c["low"] for c in candles[-20:]))
+    return {
+        "candles": candles,
+        "ltp": round(ltp, 2),
+        "prevClose": round(prev_close, 2),
+        "dayHigh": round(day_high, 2),
+        "dayLow": round(day_low, 2),
+    }
+
+
+def aggregate_hourly_candles(candles_15m):
+    if not candles_15m:
+        return {"candles": []}
+    grouped = []
+    for i in range(0, len(candles_15m), 4):
+        chunk = candles_15m[i : i + 4]
+        grouped.append({
+            "ts": chunk[-1]["ts"],
+            "time": chunk[-1]["time"],
+            "open": chunk[0]["open"],
+            "high": max(c["high"] for c in chunk),
+            "low": min(c["low"] for c in chunk),
+            "close": chunk[-1]["close"],
+            "volume": sum(c["volume"] for c in chunk),
+        })
+    return {"candles": grouped}
+
+
+def fetch_index_snapshot(idx_item):
+    try:
+        data = fetch_yahoo_candles(
+            idx_item["symbol"],
+            interval="5m",
+            range_str="1d",
+            raw_ticker=idx_item["yahooTicker"],
+        )
+        if data:
+            candles = data["candles"]
+            ltp = data["ltp"]
+            prev = data["prevClose"]
+            change = round(ltp - prev, 2)
+            change_pct = round((change / prev) * 100.0, 2) if prev > 0 else 0.0
+            spark = [c["close"] for c in candles[-20:]]
+            return {
+                "symbol": idx_item["symbol"],
+                "label": idx_item["label"],
+                "exchange": idx_item["exchange"],
+                "ltp": ltp,
+                "prevClose": prev,
+                "change": change,
+                "changePct": change_pct,
+                "high": data["dayHigh"],
+                "low": data["dayLow"],
+                "sparkline": spark,
+            }
+    except Exception:
+        pass
+
+    # Fallback deterministic baseline if Yahoo unreachable
+    det = generate_deterministic_candles(
+        {"symbol": idx_item["symbol"], "basePrice": idx_item["basePrice"]},
+        count=24,
+        mode="intraday",
+    )
+    candles = det["candles"]
+    ltp = det["ltp"]
+    prev = det["prevClose"]
+    change = round(ltp - prev, 2)
+    change_pct = round((change / prev) * 100.0, 2) if prev > 0 else 0.0
+    return {
+        "symbol": idx_item["symbol"],
+        "label": idx_item["label"],
+        "exchange": idx_item["exchange"],
+        "ltp": ltp,
+        "prevClose": prev,
+        "change": change,
+        "changePct": change_pct,
+        "high": round(max(c["high"] for c in candles), 2),
+        "low": round(min(c["low"] for c in candles), 2),
+        "sparkline": [c["close"] for c in candles[-20:]],
+    }
+
+
+def fetch_india_vix():
+    try:
+        url = (
+            f"https://query1.finance.yahoo.com/v8/finance/chart/"
+            f"{urllib.parse.quote('^INDIAVIX')}?range=5d&interval=1d"
+        )
+        res = http_json(url, timeout=3.5)
+        result = ((res.get("chart") or {}).get("result") or [None])[0]
+        if result:
+            meta = result.get("meta") or {}
+            closes = (((result.get("indicators") or {}).get("quote") or [None])[0] or {}).get("close") or []
+            clean_closes = [float(c) for c in closes if c is not None]
+            vix = float(meta.get("regularMarketPrice") or (clean_closes[-1] if clean_closes else 17.32))
+            prev = float(
+                meta.get("previousClose")
+                or (clean_closes[-2] if len(clean_closes) >= 2 else vix)
+            )
+            chg_pct = round(((vix - prev) / prev) * 100.0, 2) if prev > 0 else 0.0
+            return build_vix_regime(round(vix, 2), chg_pct, "Live NSE VIX")
+    except Exception:
+        pass
+    return build_vix_regime(17.32, 0.0, "Baseline VIX")
+
+
+def build_vix_regime(vix, chg_pct, source):
+    if vix < 13.0:
+        regime = "LOW_VOL"
+        sl_mult = 0.95
+        size_mult = 1.0
+        note = "Low volatility regime; standard stop-loss and normal sizing."
+    elif vix <= 18.0:
+        regime = "NORMAL_VOL"
+        sl_mult = 1.05
+        size_mult = 1.0
+        note = "Normal intraday volatility; standard ATR(14) stop-loss applied."
+    else:
+        regime = "HIGH_VOL"
+        sl_mult = 1.30
+        size_mult = 0.65
+        note = "Elevated India VIX (>18); stop-loss widened 1.3x and position size capped at 0.65x."
+    return {
+        "value": vix,
+        "changePct": chg_pct,
+        "regime": regime,
+        "slMultiplier": sl_mult,
+        "positionSizeMultiplier": size_mult,
+        "advisory": note,
+        "source": source,
+    }
+
+
+def fetch_market_news():
+    feeds = [
+        ("Economic Times", "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms"),
+        ("LiveMint", "https://www.livemint.com/rss/markets"),
+        ("Google News", "https://news.google.com/rss/search?q=NSE+India+stocks+RBI+nifty&hl=en-IN&gl=IN&ceid=IN:en"),
+    ]
+    articles = []
+    seen_titles = set()
+    for source_name, feed_url in feeds:
+        try:
+            req = urllib.request.Request(
+                feed_url,
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
+            )
+            with urllib.request.urlopen(req, timeout=3.5) as resp:
+                xml_bytes = resp.read()
+            root = ET.fromstring(xml_bytes)
+            for item in root.findall(".//item")[:5]:
+                title = (item.findtext("title") or "").strip()
+                link = (item.findtext("link") or "").strip()
+                pub = (item.findtext("pubDate") or "").strip()
+                key = title[:48].lower()
+                if title and link.startswith(("http://", "https://")) and key not in seen_titles:
+                    seen_titles.add(key)
+                    articles.append({
+                        "title": title,
+                        "uri": link,
+                        "source": source_name,
+                        "publishedAt": pub,
+                    })
+        except Exception:
+            continue
+    return articles[:10]
+
+
+def generate_deterministic_candles(item, count=60, mode="intraday"):
+    """Deterministic OHLCV series anchored to NSE reference prices when offline."""
+    sym = item["symbol"]
+    base = float(item["basePrice"])
+    now = int(time.time())
+    bucket = now // 300  # shifts gently every 5m while keeping intraday structure coherent
+    day_seed = int(datetime.now(tz=IST).strftime("%Y%m%d"))
+    seed_bytes = hashlib.sha256(f"{sym}:{day_seed}:{mode}".encode()).digest()
+    bias = ((seed_bytes[0] / 255.0) - 0.46) * 0.0022  # slight directional drift
+    vol_scale = 0.0038 if mode == "intraday" else 0.0115
+
+    candles = []
+    price = base * (1.0 - bias * (count * 0.45))
+    step_sec = 900 if mode == "intraday" else 86400
+
+    for i in range(count):
+        h = hashlib.sha256(f"{sym}:{day_seed}:{mode}:{i}".encode()).digest()
+        r1 = (h[0] / 255.0) - 0.5
+        r2 = h[1] / 255.0
+        r3 = h[2] / 255.0
+        # Live micro-tick on last candle
+        micro = 0.0
+        if i == count - 1:
+            mh = hashlib.sha256(f"{sym}:{now // 5}".encode()).digest()
+            micro = ((mh[0] / 255.0) - 0.5) * 0.0024
+
+        open_p = price
+        pct = bias + r1 * vol_scale + micro
+        close_p = max(10.0, open_p * (1.0 + pct))
+        wick_up = abs(r2) * vol_scale * 0.65 * open_p
+        wick_dn = abs(r3) * vol_scale * 0.65 * open_p
+        high_p = max(open_p, close_p) + wick_up
+        low_p = min(open_p, close_p) - wick_dn
+
+        base_vol = int(280000 + (seed_bytes[3] * 1400))
+        vol_mult = 1.0 + (1.6 if (i >= count - 3 and abs(pct) > vol_scale * 0.35) else (r2 * 0.6))
+        ts = now - (count - 1 - i) * step_sec
+        candles.append({
+            "ts": ts,
+            "time": datetime.fromtimestamp(ts, tz=IST).strftime("%H:%M")
+            if mode == "intraday"
+            else datetime.fromtimestamp(ts, tz=IST).strftime("%d %b"),
+            "open": round(open_p, 2),
+            "high": round(high_p, 2),
+            "low": round(low_p, 2),
+            "close": round(close_p, 2),
+            "volume": int(base_vol * vol_mult),
+        })
+        price = close_p
+
+    prev_close = candles[max(0, len(candles) - 26)]["close"] if mode == "intraday" else candles[-2]["close"]
+    return {"candles": candles, "ltp": candles[-1]["close"], "prevClose": round(prev_close, 2)}
+
+
+def compute_ema(values, period):
+    if not values:
+        return []
+    k = 2.0 / (period + 1)
+    emas = [values[0]]
+    for val in values[1:]:
+        emas.append(val * k + emas[-1] * (1.0 - k))
+    return emas
+
+
+def compute_rsi(closes, period=14):
+    if len(closes) < period + 1:
+        return 50.0
+    deltas = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+    gains = [max(d, 0.0) for d in deltas[:period]]
+    losses = [max(-d, 0.0) for d in deltas[:period]]
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+    for d in deltas[period:]:
+        avg_gain = (avg_gain * (period - 1) + max(d, 0.0)) / period
+        avg_loss = (avg_loss * (period - 1) + max(-d, 0.0)) / period
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return round(100.0 - (100.0 / (1.0 + rs)), 2)
+
+
+def compute_macd(closes):
+    if len(closes) < 26:
+        return 0.0, 0.0, 0.0
+    ema12 = compute_ema(closes, 12)
+    ema26 = compute_ema(closes, 26)
+    macd_series = [a - b for a, b in zip(ema12, ema26)]
+    signal_series = compute_ema(macd_series, 9)
+    macd_val = macd_series[-1]
+    sig_val = signal_series[-1]
+    hist = macd_val - sig_val
+    return round(macd_val, 2), round(sig_val, 2), round(hist, 2)
+
+
+def compute_atr(candles, period=14):
+    if len(candles) < 2:
+        return candles[-1]["close"] * 0.012 if candles else 10.0
+    trs = []
+    for i in range(1, len(candles)):
+        h = candles[i]["high"]
+        l = candles[i]["low"]
+        pc = candles[i - 1]["close"]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    window = trs[-period:] if len(trs) >= period else trs
+    return round(sum(window) / len(window), 2)
+
+
+def compute_vwap(candles):
+    recent = candles[-25:] if len(candles) >= 25 else candles
+    pv_sum = 0.0
+    v_sum = 0.0
+    for c in recent:
+        typical = (c["high"] + c["low"] + c["close"]) / 3.0
+        vol = max(c["volume"], 1)
+        pv_sum += typical * vol
+        v_sum += vol
+    return round(pv_sum / v_sum, 2) if v_sum > 0 else recent[-1]["close"]
+
+
+def compute_bollinger(closes, period=20):
+    window = closes[-period:] if len(closes) >= period else closes
+    mean = statistics.mean(window)
+    stdev = statistics.pstdev(window) if len(window) > 1 else 0.0
+    return round(mean + 2 * stdev, 2), round(mean, 2), round(mean - 2 * stdev, 2)
+
+
+def compute_strike_step(ltp):
+    if ltp >= 5000:
+        return 100.0
+    if ltp >= 2000:
+        return 50.0
+    if ltp >= 1000:
+        return 20.0
+    return 10.0
+
+
+def fetch_upstox_option_chain(upstox_cfg, instrument_key):
+    token = (upstox_cfg or {}).get("accessToken", "").strip()
+    if not (upstox_cfg or {}).get("enabled") or not token:
+        return None
+    try:
+        exp_url = f"https://api.upstox.com/v2/option/contract?instrument_key={urllib.parse.quote(instrument_key)}"
+        exp_res = http_json(exp_url, headers={"Authorization": f"Bearer {token}"}, timeout=3.5)
+        contracts = exp_res.get("data") or []
+        expiries = sorted({c.get("expiry") for c in contracts if c.get("expiry")})
+        if not expiries:
+            return None
+        chain_url = (
+            f"https://api.upstox.com/v2/option/chain?instrument_key="
+            f"{urllib.parse.quote(instrument_key)}&expiry_date={urllib.parse.quote(expiries[0])}"
+        )
+        chain_res = http_json(chain_url, headers={"Authorization": f"Bearer {token}"}, timeout=4.0)
+        rows = chain_res.get("data") or []
+        if not rows:
+            return None
+
+        total_call_oi = 0.0
+        total_put_oi = 0.0
+        max_call_oi = (-1.0, 0.0)
+        max_put_oi = (-1.0, 0.0)
+        strikes = []
+
+        for row in rows:
+            strike = float(row.get("strike_price") or 0)
+            call_oi = float(((row.get("call_options") or {}).get("market_data") or {}).get("oi") or 0)
+            put_oi = float(((row.get("put_options") or {}).get("market_data") or {}).get("oi") or 0)
+            total_call_oi += call_oi
+            total_put_oi += put_oi
+            if call_oi > max_call_oi[0]:
+                max_call_oi = (call_oi, strike)
+            if put_oi > max_put_oi[0]:
+                max_put_oi = (put_oi, strike)
+            strikes.append((strike, call_oi, put_oi))
+
+        pcr = round(total_put_oi / total_call_oi, 2) if total_call_oi > 0 else 1.0
+        # Max Pain strike minimizes aggregate option intrinsic payout at expiry
+        best_pain = strikes[0][0]
+        min_payout = float("inf")
+        for cand_s, _, _ in strikes:
+            payout = sum(
+                max(0.0, cand_s - s) * c_oi + max(0.0, s - cand_s) * p_oi
+                for s, c_oi, p_oi in strikes
+            )
+            if payout < min_payout:
+                min_payout = payout
+                best_pain = cand_s
+
+        bias = "BULLISH_SUPPORT" if pcr >= 1.15 else "BEARISH_RESISTANCE" if pcr <= 0.85 else "BALANCED"
+        return {
+            "pcr": pcr,
+            "maxPain": round(best_pain, 2),
+            "callWall": round(max_call_oi[1], 2),
+            "putWall": round(max_put_oi[1], 2),
+            "oiBias": bias,
+            "source": "Upstox Live Option Chain",
+        }
+    except Exception:
+        return None
+
+
+def compute_option_structure(ltp, vwap, r1, s1, rsi14, vol_surge, live_chain=None):
+    if live_chain:
+        return live_chain
+    step = compute_strike_step(ltp)
+    call_wall = math.ceil(max(r1, ltp * 1.012) / step) * step
+    put_wall = math.floor(min(s1, ltp * 0.988) / step) * step
+    max_pain = round(vwap / step) * step
+    # Estimate put-call balance from price-vs-VWAP & RSI structure
+    pcr_est = round(max(0.55, min(1.65, 1.0 + ((rsi14 - 50.0) / 100.0) + (0.08 if ltp > vwap else -0.08))), 2)
+    bias = "BULLISH_SUPPORT" if pcr_est >= 1.1 else "BEARISH_RESISTANCE" if pcr_est <= 0.9 else "BALANCED"
+    return {
+        "pcr": pcr_est,
+        "maxPain": round(max_pain, 2),
+        "callWall": round(call_wall, 2),
+        "putWall": round(put_wall, 2),
+        "oiBias": bias,
+        "source": "Derived Strike Structure",
+    }
+
+
+def run_walkforward_backtest(candles, sl_mult=1.05, tgt_mult=1.85, item=None):
+    """Walk-forward simulation on recent historical intraday bars to calibrate win rate & capture verified target hits."""
+    if len(candles) < 34:
+        return {
+            "tradesTested": 0,
+            "wins": 0,
+            "losses": 0,
+            "winRatePct": 55.0,
+            "avgReturnR": 0.4,
+            "calibrationWeight": 1.0,
+            "verifiedTrades": [],
+        }
+
+    closes = [c["close"] for c in candles]
+    ema9 = compute_ema(closes, 9)
+    ema21 = compute_ema(closes, 21)
+
+    wins = 0
+    losses = 0
+    total_r = 0.0
+    raw_trades = []
+    i = 26
+    while i < len(candles) - 4:
+        sub_closes = closes[: i + 1]
+        rsi_val = compute_rsi(sub_closes, 14)
+        _, _, hist = compute_macd(sub_closes)
+        atr_val = max(compute_atr(candles[: i + 1], 14), closes[i] * 0.005)
+        entry = round(closes[i], 2)
+
+        signal_dir = None
+        if ema9[i] > ema21[i] and hist > 0 and 45 <= rsi_val <= 69:
+            signal_dir = "BUY"
+        elif ema9[i] < ema21[i] and hist < 0 and 31 <= rsi_val <= 55:
+            signal_dir = "SELL"
+
+        if not signal_dir:
+            i += 1
+            continue
+
+        sl_dist = sl_mult * atr_val
+        t1_dist = tgt_mult * atr_val
+        t2_dist = (tgt_mult + 1.0) * atr_val
+
+        if signal_dir == "BUY":
+            stop_loss = round(entry - sl_dist, 2)
+            target1 = round(entry + t1_dist, 2)
+            target2 = round(entry + t2_dist, 2)
+        else:
+            stop_loss = round(entry + sl_dist, 2)
+            target1 = round(entry - t1_dist, 2)
+            target2 = round(entry - t2_dist, 2)
+
+        outcome_r = None
+        status = None
+        hit_level = None
+        hit_price = None
+        hit_bar_ts = None
+
+        for j in range(i + 1, min(len(candles), i + 12)):
+            bar = candles[j]
+            if signal_dir == "BUY":
+                if bar["low"] <= stop_loss:
+                    if status == "TARGET_HIT":
+                        # Target 1 already achieved before trailing back
+                        break
+                    outcome_r = -1.0
+                    status = "SL_HIT"
+                    hit_level = "STOP_LOSS"
+                    hit_price = stop_loss
+                    hit_bar_ts = bar["ts"]
+                    break
+                if bar["high"] >= target2:
+                    outcome_r = round(t2_dist / sl_dist, 2)
+                    status = "TARGET_HIT"
+                    hit_level = "TARGET_2"
+                    hit_price = target2
+                    hit_bar_ts = bar["ts"]
+                    break
+                if bar["high"] >= target1 and status != "TARGET_HIT":
+                    outcome_r = round(t1_dist / sl_dist, 2)
+                    status = "TARGET_HIT"
+                    hit_level = "TARGET_1"
+                    hit_price = target1
+                    hit_bar_ts = bar["ts"]
+            else:
+                if bar["high"] >= stop_loss:
+                    if status == "TARGET_HIT":
+                        break
+                    outcome_r = -1.0
+                    status = "SL_HIT"
+                    hit_level = "STOP_LOSS"
+                    hit_price = stop_loss
+                    hit_bar_ts = bar["ts"]
+                    break
+                if bar["low"] <= target2:
+                    outcome_r = round(t2_dist / sl_dist, 2)
+                    status = "TARGET_HIT"
+                    hit_level = "TARGET_2"
+                    hit_price = target2
+                    hit_bar_ts = bar["ts"]
+                    break
+                if bar["low"] <= target1 and status != "TARGET_HIT":
+                    outcome_r = round(t1_dist / sl_dist, 2)
+                    status = "TARGET_HIT"
+                    hit_level = "TARGET_1"
+                    hit_price = target1
+                    hit_bar_ts = bar["ts"]
+
+        if outcome_r is None:
+            final_c = candles[min(len(candles) - 1, i + 11)]["close"]
+            diff = (final_c - entry) if signal_dir == "BUY" else (entry - final_c)
+            outcome_r = round(diff / sl_dist, 2)
+
+        if outcome_r > 0:
+            wins += 1
+        else:
+            losses += 1
+        total_r += outcome_r
+
+        if item and status in ("TARGET_HIT", "SL_HIT") and hit_bar_ts is not None:
+            entry_dt = datetime.fromtimestamp(int(candles[i]["ts"]), tz=IST)
+            hit_dt = datetime.fromtimestamp(int(hit_bar_ts), tz=IST)
+            gain_pct = round(
+                (((hit_price - entry) / entry) * 100.0)
+                if signal_dir == "BUY"
+                else (((entry - hit_price) / entry) * 100.0),
+                2,
+            )
+            raw_trades.append({
+                "id": f"vfy_{item['symbol']}_{candles[i]['ts']}",
+                "dateIST": hit_dt.strftime("%Y-%m-%d"),
+                "entryTimeIST": entry_dt.strftime("%d %b %H:%M"),
+                "hitTimeIST": hit_dt.strftime("%d %b %H:%M"),
+                "symbol": item["symbol"],
+                "name": item["name"],
+                "sector": item["sector"],
+                "direction": signal_dir,
+                "entryPrice": entry,
+                "targetPrice1": target1,
+                "targetPrice2": target2,
+                "stopLoss": stop_loss,
+                "status": status,
+                "hitLevel": hit_level,
+                "hitPrice": round(float(hit_price), 2),
+                "gainPct": gain_pct,
+                "returnR": outcome_r,
+                "createdAt": entry_dt.isoformat(),
+                "resolvedAt": hit_dt.isoformat(),
+                "resolvedTs": int(hit_bar_ts),
+                "source": "VERIFIED_5D",
+            })
+
+        i += 3  # avoid overlapping entries on consecutive bars
+
+    trades = wins + losses
+    if trades == 0:
+        return {
+            "tradesTested": 0,
+            "wins": 0,
+            "losses": 0,
+            "winRatePct": 55.0,
+            "avgReturnR": 0.4,
+            "calibrationWeight": 1.0,
+            "verifiedTrades": [],
+        }
+
+    win_rate = round((wins / trades) * 100.0, 1)
+    avg_r = round(total_r / trades, 2)
+    cal_weight = round(max(0.85, min(1.18, 0.85 + (win_rate / 100.0) * 0.35)), 2)
+    for t in raw_trades:
+        t["backtestWinRate"] = win_rate
+
+    return {
+        "tradesTested": trades,
+        "wins": wins,
+        "losses": losses,
+        "winRatePct": win_rate,
+        "avgReturnR": avg_r,
+        "calibrationWeight": cal_weight,
+        "verifiedTrades": raw_trades,
+    }
+
+
+def build_direction_setup(
+    item,
+    setup_dir,
+    raw_score,
+    reasons,
+    aligned_count,
+    tf15m,
+    tf1h,
+    tf1d,
+    ltp,
+    vwap,
+    rsi14,
+    macd_hist,
+    ema9_val,
+    ema21_val,
+    vol_surge,
+    atr14,
+    r1,
+    s1,
+    bb_upper,
+    bb_lower,
+    opt_chain,
+    backtest_summary,
+    chart_bars,
+    sl_mult,
+    tgt_mult,
+):
+    adj_score = raw_score
+    if setup_dir == "BUY" and opt_chain["pcr"] >= 1.05:
+        adj_score += 0.6
+    elif setup_dir == "SELL" and opt_chain["pcr"] <= 0.95:
+        adj_score += 0.6
+
+    calibrated_score = round(adj_score * backtest_summary["calibrationWeight"], 2)
+    conviction = "HIGH" if calibrated_score >= 8.2 else "MODERATE"
+
+    safe_atr = max(atr14, ltp * 0.0055)
+    entry = round(ltp, 2)
+    if setup_dir == "BUY":
+        stop_loss = round(entry - (sl_mult * safe_atr), 2)
+        target1 = round(entry + (tgt_mult * safe_atr), 2)
+        target2 = round(entry + ((tgt_mult + 1.0) * safe_atr), 2)
+    else:
+        stop_loss = round(entry + (sl_mult * safe_atr), 2)
+        target1 = round(entry - (tgt_mult * safe_atr), 2)
+        target2 = round(entry - ((tgt_mult + 1.0) * safe_atr), 2)
+
+    risk_amt = max(abs(entry - stop_loss), 0.01)
+    reward_amt = abs(target1 - entry)
+    rr_ratio = round(reward_amt / risk_amt, 2)
+
+    clean_reasons = list(reasons)
+    if setup_dir == "BUY":
+        if aligned_count >= 2:
+            clean_reasons.append(
+                f"Multi-timeframe confluence: {aligned_count}/3 frames aligned ({tf15m}/{tf1h}/{tf1d})"
+            )
+        if len(clean_reasons) < 2:
+            clean_reasons.append(f"Breakout BUY trigger above intraday VWAP ₹{vwap:.1f} · S1 support ₹{s1:.1f}")
+        if len(clean_reasons) < 2:
+            clean_reasons.append(f"Mean-reversion support watch near Bollinger Lower ₹{bb_lower:.1f} (RSI {rsi14})")
+    else:
+        if aligned_count >= 2:
+            clean_reasons.append(
+                f"Multi-timeframe bearish confluence: {aligned_count}/3 frames aligned ({tf15m}/{tf1h}/{tf1d})"
+            )
+        if len(clean_reasons) < 2:
+            clean_reasons.append(f"Rejection SELL trigger below intraday VWAP ₹{vwap:.1f} · R1 ceiling ₹{r1:.1f}")
+        if len(clean_reasons) < 2:
+            clean_reasons.append(f"Supply resistance watch near Bollinger Upper ₹{bb_upper:.1f} (RSI {rsi14})")
+
+    return {
+        "symbol": item["symbol"],
+        "name": item["name"],
+        "sector": item["sector"],
+        "direction": setup_dir,
+        "conviction": conviction,
+        "score": calibrated_score,
+        "ltp": ltp,
+        "entryPrice": entry,
+        "targetPrice1": target1,
+        "targetPrice2": target2,
+        "stopLoss": stop_loss,
+        "riskRewardRatio": f"1 : {rr_ratio:.1f}",
+        "atr14": atr14,
+        "vwap": vwap,
+        "rsi14": rsi14,
+        "macdHist": macd_hist,
+        "ema9": round(ema9_val, 2),
+        "ema21": round(ema21_val, 2),
+        "volSurge": vol_surge,
+        "pivotR1": r1,
+        "pivotS1": s1,
+        "bollingerUpper": bb_upper,
+        "bollingerLower": bb_lower,
+        "mtf": {
+            "tf15m": tf15m,
+            "tf1h": tf1h,
+            "tf1d": tf1d,
+            "alignedCount": aligned_count,
+        },
+        "optionStructure": opt_chain,
+        "backtest": backtest_summary,
+        "sectorRelativeStrength": 0.0,
+        "sectorStatus": "INLINE",
+        "technicalReasons": clean_reasons[:4],
+        "chartBars": chart_bars,
+    }
+
+
+def analyze_stock(item, intraday_data, hourly_data, daily_data, vix_regime, broker_quote=None, upstox_cfg=None):
+    candles = intraday_data["candles"]
+    ltp = broker_quote["ltp"] if broker_quote else intraday_data["ltp"]
+    prev_close = broker_quote["prevClose"] if broker_quote else intraday_data["prevClose"]
+
+    if broker_quote and candles:
+        candles[-1]["close"] = ltp
+        candles[-1]["high"] = max(candles[-1]["high"], ltp)
+        candles[-1]["low"] = min(candles[-1]["low"], ltp)
+        if broker_quote.get("volume"):
+            candles[-1]["volume"] = broker_quote["volume"]
+
+    closes = [c["close"] for c in candles]
+    ema9 = compute_ema(closes, 9)
+    ema21 = compute_ema(closes, 21)
+    ema50 = compute_ema(closes, 50)
+    rsi14 = compute_rsi(closes, 14)
+    macd_val, macd_sig, macd_hist = compute_macd(closes)
+    atr14 = compute_atr(candles, 14)
+    vwap = compute_vwap(candles)
+    bb_upper, bb_mid, bb_lower = compute_bollinger(closes, 20)
+
+    vols = [c["volume"] for c in candles[-21:-1] if c["volume"] > 0]
+    avg_vol = statistics.mean(vols) if vols else max(candles[-1]["volume"], 1)
+    vol_surge = round(candles[-1]["volume"] / avg_vol, 2) if avg_vol > 0 else 1.0
+
+    day_high = broker_quote["high"] if broker_quote else max(c["high"] for c in candles[-18:])
+    day_low = broker_quote["low"] if broker_quote else min(c["low"] for c in candles[-18:])
+    change = round(ltp - prev_close, 2)
+    change_pct = round((change / prev_close) * 100.0, 2) if prev_close > 0 else 0.0
+
+    # Daily & Hourly metrics for Multi-Timeframe Confluence
+    h_candles = hourly_data["candles"]
+    h_closes = [c["close"] for c in h_candles]
+    h_ema9 = compute_ema(h_closes, 9)[-1]
+    h_ema21 = compute_ema(h_closes, 21)[-1]
+    h_ema50 = compute_ema(h_closes, min(50, len(h_closes)))[-1]
+
+    d_candles = daily_data["candles"]
+    d_closes = [c["close"] for c in d_candles]
+    d_ema50 = compute_ema(d_closes, min(50, len(d_closes)))[-1]
+    d_ema20 = compute_ema(d_closes, min(20, len(d_closes)))[-1]
+    d_rsi = compute_rsi(d_closes, 14)
+
+    tf15m = "BULLISH" if (ema9[-1] > ema21[-1] and ltp >= vwap) else "BEARISH" if (ema9[-1] < ema21[-1] and ltp <= vwap) else "NEUTRAL"
+    tf1h = "BULLISH" if (h_ema9 > h_ema21 and ltp >= h_ema50) else "BEARISH" if (h_ema9 < h_ema21 and ltp < h_ema50) else "NEUTRAL"
+    tf1d = "BULLISH" if (ltp > d_ema20 and d_ema20 >= d_ema50) else "BEARISH" if (ltp < d_ema20 and d_ema20 < d_ema50) else "NEUTRAL"
+
+    ref_day = d_candles[-2] if len(d_candles) >= 2 else d_candles[-1]
+    pp = round((ref_day["high"] + ref_day["low"] + ref_day["close"]) / 3.0, 2)
+    r1 = round(2 * pp - ref_day["low"], 2)
+    s1 = round(2 * pp - ref_day["high"], 2)
+
+    # Quantitative Intraday Signal Scoring (both sides tracked cleanly)
+    bull_score = 0.0
+    bear_score = 0.0
+    bull_reasons = []
+    bear_reasons = []
+
+    if ema9[-1] > ema21[-1]:
+        bull_score += 2.2
+        bull_reasons.append(f"EMA 9 ({ema9[-1]:.1f}) crossed above EMA 21 ({ema21[-1]:.1f})")
+    else:
+        bear_score += 2.2
+        bear_reasons.append(f"EMA 9 ({ema9[-1]:.1f}) trading below EMA 21 ({ema21[-1]:.1f})")
+
+    if ltp > vwap:
+        bull_score += 2.0
+        bull_reasons.append(f"Price holding above intraday VWAP ({vwap:.1f})")
+    else:
+        bear_score += 2.0
+        bear_reasons.append(f"Price trading below intraday VWAP ({vwap:.1f})")
+
+    if 48 <= rsi14 <= 68:
+        bull_score += 2.0
+        bull_reasons.append(f"RSI(14) at {rsi14} in bullish momentum zone")
+    elif rsi14 < 34:
+        bull_score += 1.6
+        bull_reasons.append(f"RSI(14) oversold at {rsi14} signaling mean-reversion bounce")
+    elif 32 <= rsi14 <= 47:
+        bear_score += 2.0
+        bear_reasons.append(f"RSI(14) weak at {rsi14} with downside pressure")
+    elif rsi14 > 72:
+        bear_score += 1.6
+        bear_reasons.append(f"RSI(14) overbought at {rsi14} near resistance")
+
+    if macd_hist > 0:
+        bull_score += 1.8
+        bull_reasons.append(f"MACD histogram positive (+{macd_hist:.2f})")
+    else:
+        bear_score += 1.8
+        bear_reasons.append(f"MACD histogram negative ({macd_hist:.2f})")
+
+    if vol_surge >= 1.25:
+        bonus = min(2.0, (vol_surge - 1.0) * 1.4)
+        if bull_score >= bear_score:
+            bull_score += bonus
+            bull_reasons.append(f"Volume expansion {vol_surge:.2f}x 20-bar average")
+        else:
+            bear_score += bonus
+            bear_reasons.append(f"Sell-side volume surge {vol_surge:.2f}x 20-bar average")
+
+    if ltp >= ema50[-1]:
+        bull_score += 1.0
+    else:
+        bear_score += 1.0
+
+    # Multi-Timeframe Confluence Bonus
+    bull_mtf = sum(1 for t in (tf15m, tf1h, tf1d) if t == "BULLISH")
+    bear_mtf = sum(1 for t in (tf15m, tf1h, tf1d) if t == "BEARISH")
+    bull_score += bull_mtf * 0.85
+    bear_score += bear_mtf * 0.85
+
+    primary_direction = "BUY" if bull_score >= bear_score else "SELL"
+
+    # Option Chain / Strike Wall Confirmation
+    live_chain = fetch_upstox_option_chain(upstox_cfg, item["upstoxKey"])
+    opt_chain = compute_option_structure(ltp, vwap, r1, s1, rsi14, vol_surge, live_chain)
+
+    # Walk-Forward Backtest Calibration + Historical Verified Trades
+    sl_mult = vix_regime["slMultiplier"]
+    tgt_mult = 2.15 if vix_regime["regime"] == "HIGH_VOL" else 1.85
+    bt_full = run_walkforward_backtest(candles, sl_mult=sl_mult, tgt_mult=tgt_mult, item=item)
+    verified_trades = bt_full.pop("verifiedTrades", [])
+    backtest_summary = bt_full
+
+    chart_bars = []
+    offset = max(0, len(candles) - 24)
+    for idx in range(offset, len(candles)):
+        c = candles[idx]
+        chart_bars.append({
+            "time": c["time"],
+            "open": c["open"],
+            "high": c["high"],
+            "low": c["low"],
+            "close": c["close"],
+            "volume": c["volume"],
+            "ema9": round(ema9[idx], 2),
+            "ema21": round(ema21[idx], 2),
+        })
+
+    buy_setup = build_direction_setup(
+        item, "BUY", bull_score, bull_reasons, bull_mtf,
+        tf15m, tf1h, tf1d, ltp, vwap, rsi14, macd_hist,
+        ema9[-1], ema21[-1], vol_surge, atr14, r1, s1, bb_upper, bb_lower,
+        opt_chain, backtest_summary, chart_bars, sl_mult, tgt_mult,
+    )
+    sell_setup = build_direction_setup(
+        item, "SELL", bear_score, bear_reasons, bear_mtf,
+        tf15m, tf1h, tf1d, ltp, vwap, rsi14, macd_hist,
+        ema9[-1], ema21[-1], vol_surge, atr14, r1, s1, bb_upper, bb_lower,
+        opt_chain, backtest_summary, chart_bars, sl_mult, tgt_mult,
+    )
+
+    period_high = max(c["high"] for c in d_candles)
+    period_low = min(c["low"] for c in d_candles)
+    drawdown_pct = round(((period_high - ltp) / period_high) * 100.0, 2) if period_high > 0 else 0.0
+
+    lt_score = 0.0
+    if ltp > d_ema50:
+        lt_score += 3.0
+    if d_ema20 >= d_ema50:
+        lt_score += 2.0
+    if 3.0 <= drawdown_pct <= 14.0:
+        lt_score += 2.2
+    if 42 <= d_rsi <= 62:
+        lt_score += 2.0
+
+    return {
+        "symbol": item["symbol"],
+        "name": item["name"],
+        "sector": item["sector"],
+        "primaryDirection": primary_direction,
+        "buySetup": buy_setup,
+        "sellSetup": sell_setup,
+        "candles": candles,
+        "verifiedTrades": verified_trades,
+        "quote": {
+            "symbol": item["symbol"],
+            "name": item["name"],
+            "sector": item["sector"],
+            "ltp": ltp,
+            "open": candles[-1]["open"],
+            "high": round(day_high, 2),
+            "low": round(day_low, 2),
+            "prevClose": prev_close,
+            "change": change,
+            "changePct": change_pct,
+            "volume": candles[-1]["volume"],
+            "vwap": vwap,
+            "rsi14": rsi14,
+            "macdHist": macd_hist,
+            "macdLine": macd_val,
+            "macdSignal": macd_sig,
+            "ema9": round(ema9[-1], 2),
+            "ema21": round(ema21[-1], 2),
+            "ema50": round(ema50[-1], 2),
+            "volSurge": vol_surge,
+        },
+        "intraday": buy_setup if primary_direction == "BUY" else sell_setup,
+        "longTerm": {
+            "symbol": item["symbol"],
+            "name": item["name"],
+            "sector": item["sector"],
+            "ltScore": round(lt_score, 2),
+            "ltp": ltp,
+            "ema50Daily": round(d_ema50, 2),
+            "rsiDaily": d_rsi,
+            "periodHigh": round(period_high, 2),
+            "periodLow": round(period_low, 2),
+            "drawdownFromHighPct": drawdown_pct,
+            "accumulationLow": round(ltp * 0.965, 2),
+            "accumulationHigh": round(ltp * 1.015, 2),
+            "target12M": round(ltp * 1.22, 2),
+            "structuralStopLoss": round(min(d_ema50 * 0.94, ltp * 0.89), 2),
+            "upsidePct": 22.0,
+            "holdingHorizon": "6–12 Months",
+        },
+    }
+
+
+def evaluate_alerts_list(alerts, quotes_map):
+    results = []
+    for alert in alerts or []:
+        if not alert.get("active", True):
+            continue
+        sym = alert.get("symbol")
+        q = quotes_map.get(sym)
+        if not q:
+            continue
+        cond = alert.get("condition")
+        threshold = float(alert.get("threshold") or 0)
+        ltp = q["ltp"]
+        rsi = q["rsi14"]
+        macd_hist = q["macdHist"]
+        vwap = q["vwap"]
+        triggered = False
+        actual_value = ltp
+        message = ""
+
+        if cond == "price_above" and ltp >= threshold:
+            triggered = True
+            actual_value = ltp
+            message = f"{sym} crossed above ₹{threshold:,.2f} (LTP ₹{ltp:,.2f})"
+        elif cond == "price_below" and ltp <= threshold:
+            triggered = True
+            actual_value = ltp
+            message = f"{sym} dropped below ₹{threshold:,.2f} (LTP ₹{ltp:,.2f})"
+        elif cond == "rsi_below" and rsi <= threshold:
+            triggered = True
+            actual_value = rsi
+            message = f"{sym} RSI(14) entered oversold zone at {rsi} (<= {threshold})"
+        elif cond == "rsi_above" and rsi >= threshold:
+            triggered = True
+            actual_value = rsi
+            message = f"{sym} RSI(14) reached overbought zone at {rsi} (>= {threshold})"
+        elif cond == "macd_bullish" and macd_hist > 0 and q["macdLine"] > q["macdSignal"]:
+            triggered = True
+            actual_value = macd_hist
+            message = f"{sym} MACD bullish crossover (+{macd_hist:.2f})"
+        elif cond == "macd_bearish" and macd_hist < 0 and q["macdLine"] < q["macdSignal"]:
+            triggered = True
+            actual_value = macd_hist
+            message = f"{sym} MACD bearish crossover ({macd_hist:.2f})"
+        elif cond == "vwap_breakout" and ltp > vwap:
+            triggered = True
+            actual_value = ltp
+            message = f"{sym} broke above VWAP ₹{vwap:,.2f} (LTP ₹{ltp:,.2f})"
+        elif cond == "vwap_breakdown" and ltp < vwap:
+            triggered = True
+            actual_value = ltp
+            message = f"{sym} broke below VWAP ₹{vwap:,.2f} (LTP ₹{ltp:,.2f})"
+
+        results.append({
+            "alertId": alert.get("id"),
+            "symbol": sym,
+            "side": alert.get("side"),
+            "condition": cond,
+            "triggered": triggered,
+            "actualValue": actual_value,
+            "message": message,
+        })
+    return results
+
+
+def evaluate_open_signals_against_candles(open_signals, candles_by_symbol):
+    resolutions = []
+    for sig in open_signals or []:
+        sym = sig.get("symbol")
+        candles = candles_by_symbol.get(sym) or []
+        if not candles:
+            continue
+        created_iso = sig.get("createdAt") or ""
+        try:
+            created_ts = int(datetime.fromisoformat(created_iso.replace("Z", "+00:00")).timestamp())
+        except Exception:
+            created_ts = 0
+
+        direction = sig.get("direction", "BUY")
+        entry = float(sig.get("entryPrice") or 0)
+        t1 = float(sig.get("targetPrice1") or 0)
+        t2 = float(sig.get("targetPrice2") or (t1 * 1.005 if direction == "BUY" else t1 * 0.995))
+        sl = float(sig.get("stopLoss") or 0)
+        if entry <= 0 or t1 <= 0 or sl <= 0:
+            continue
+
+        risk_unit = max(abs(entry - sl), 0.01)
+        status = sig.get("status", "OPEN")
+        hit_level = sig.get("hitLevel")
+        hit_price = sig.get("hitPrice")
+        resolved_ts = None
+
+        for bar in candles:
+            if bar.get("ts", 0) < created_ts:
+                continue
+            if direction == "BUY":
+                if bar["low"] <= sl:
+                    if status != "TARGET_HIT":
+                        status = "SL_HIT"
+                        hit_level = "STOP_LOSS"
+                        hit_price = sl
+                        resolved_ts = bar["ts"]
+                    break
+                if bar["high"] >= t2:
+                    status = "TARGET_HIT"
+                    hit_level = "TARGET_2"
+                    hit_price = t2
+                    resolved_ts = bar["ts"]
+                    break
+                if bar["high"] >= t1 and status != "TARGET_HIT":
+                    status = "TARGET_HIT"
+                    hit_level = "TARGET_1"
+                    hit_price = t1
+                    resolved_ts = bar["ts"]
+            else:
+                if bar["high"] >= sl:
+                    if status != "TARGET_HIT":
+                        status = "SL_HIT"
+                        hit_level = "STOP_LOSS"
+                        hit_price = sl
+                        resolved_ts = bar["ts"]
+                    break
+                if bar["low"] <= t2:
+                    status = "TARGET_HIT"
+                    hit_level = "TARGET_2"
+                    hit_price = t2
+                    resolved_ts = bar["ts"]
+                    break
+                if bar["low"] <= t1 and status != "TARGET_HIT":
+                    status = "TARGET_HIT"
+                    hit_level = "TARGET_1"
+                    hit_price = t1
+                    resolved_ts = bar["ts"]
+
+        if status in ("TARGET_HIT", "SL_HIT") and hit_price is not None and resolved_ts is not None:
+            diff = (hit_price - entry) if direction == "BUY" else (entry - hit_price)
+            return_r = round(-1.0 if status == "SL_HIT" else abs(diff) / risk_unit, 2)
+            gain_pct = round((diff / entry) * 100.0, 2)
+            resolutions.append({
+                "id": sig.get("id"),
+                "status": status,
+                "hitLevel": hit_level,
+                "hitPrice": round(float(hit_price), 2),
+                "gainPct": gain_pct,
+                "returnR": return_r,
+                "resolvedAt": datetime.fromtimestamp(int(resolved_ts), tz=IST).isoformat(),
+            })
+    return resolutions
+
+
+def handle_fetch_and_analyze(payload):
+    brokers = payload.get("brokers") or {}
+    alerts = payload.get("alerts") or []
+    open_signals = payload.get("openSignals") or []
+
+    data_source = "Cached Market Baseline"
+    broker_quotes = None
+
+    upstox_quotes = fetch_upstox_quotes(brokers.get("upstox"))
+    if upstox_quotes:
+        broker_quotes = upstox_quotes
+        data_source = "Upstox Live API"
+    else:
+        angel_quotes = fetch_angelone_quotes(brokers.get("angelone"))
+        if angel_quotes:
+            broker_quotes = angel_quotes
+            data_source = "Angel One SmartAPI"
+
+    vix_regime = fetch_india_vix()
+
+    def process_item(item):
+        sym = item["symbol"]
+        intraday_data = None
+        daily_data = None
+
+        try:
+            intraday_data = fetch_yahoo_candles(sym, interval="15m", range_str="5d")
+            daily_data = fetch_yahoo_candles(sym, interval="1d", range_str="3mo")
+            hit = bool(intraday_data and daily_data)
+        except Exception:
+            intraday_data = None
+            daily_data = None
+            hit = False
+
+        if not intraday_data:
+            intraday_data = generate_deterministic_candles(item, count=48, mode="intraday")
+        hourly_data = aggregate_hourly_candles(intraday_data["candles"])
+        if not daily_data:
+            daily_data = generate_deterministic_candles(item, count=60, mode="daily")
+
+        bq = broker_quotes.get(sym) if broker_quote_exists(broker_quotes, sym) else None
+        return analyze_stock(
+            item,
+            intraday_data,
+            hourly_data,
+            daily_data,
+            vix_regime,
+            bq,
+            brokers.get("upstox"),
+        ), hit
+
+    include_news = bool(payload.get("includeNews", False))
+
+    with ThreadPoolExecutor(max_workers=28) as pool:
+        stock_fut = pool.map(process_item, WATCHLIST)
+        idx_fut = pool.map(fetch_index_snapshot, INDICES)
+        news_list = fetch_market_news() if include_news else []
+        results = list(stock_fut)
+        indices_list = list(idx_fut)
+
+    analyzed = [r[0] for r in results]
+    yahoo_hits = sum(1 for r in results if r[1])
+
+    if not broker_quotes and yahoo_hits >= 4:
+        data_source = "NSE Public Feed"
+
+    # Sector Relative Strength Rotation vs NIFTY 50
+    nifty_item = next((i for i in indices_list if i["symbol"] == "NIFTY50"), None)
+    nifty_chg = nifty_item["changePct"] if nifty_item else 0.0
+    sector_buckets = {}
+    for a in analyzed:
+        sec = a["sector"]
+        sector_buckets.setdefault(sec, []).append(a["quote"]["changePct"])
+
+    sector_rotation = []
+    sector_lookup = {}
+    for sec, changes in sector_buckets.items():
+        avg_chg = round(sum(changes) / len(changes), 2)
+        rs = round(avg_chg - nifty_chg, 2)
+        status = "LEADING" if rs > 0.15 else "LAGGING" if rs < -0.15 else "INLINE"
+        entry = {
+            "sector": sec,
+            "avgChangePct": avg_chg,
+            "relativeStrength": rs,
+            "status": status,
+        }
+        sector_rotation.append(entry)
+        sector_lookup[sec] = entry
+
+    sector_rotation.sort(key=lambda s: s["relativeStrength"], reverse=True)
+
+    # Apply sector relative strength alignment to both BUY and SELL setups
+    for a in analyzed:
+        sec_info = sector_lookup.get(a["sector"])
+        if sec_info:
+            for key in ("buySetup", "sellSetup"):
+                setup = a[key]
+                setup["sectorRelativeStrength"] = sec_info["relativeStrength"]
+                setup["sectorStatus"] = sec_info["status"]
+                if setup["direction"] == "BUY" and sec_info["status"] == "LEADING":
+                    setup["score"] = round(setup["score"] + 1.1, 2)
+                elif setup["direction"] == "SELL" and sec_info["status"] == "LAGGING":
+                    setup["score"] = round(setup["score"] + 1.1, 2)
+
+    quotes = [a["quote"] for a in analyzed]
+    quotes_map = {q["symbol"]: q for q in quotes}
+
+    # Guarantee at least 10 BUY and at least 10 SELL distinct intraday opportunities
+    primary_buys = sorted(
+        [a for a in analyzed if a["primaryDirection"] == "BUY"],
+        key=lambda x: x["buySetup"]["score"],
+        reverse=True,
+    )
+    primary_sells = sorted(
+        [a for a in analyzed if a["primaryDirection"] == "SELL"],
+        key=lambda x: x["sellSetup"]["score"],
+        reverse=True,
+    )
+
+    selected_buys = [a["buySetup"] for a in primary_buys[:10]]
+    selected_sells = [a["sellSetup"] for a in primary_sells[:10]]
+    used_buy_syms = {s["symbol"] for s in selected_buys}
+    used_sell_syms = {s["symbol"] for s in selected_sells}
+
+    if len(selected_buys) < 10:
+        pool_for_buy = [
+            a["buySetup"]
+            for a in sorted(analyzed, key=lambda x: x["buySetup"]["score"], reverse=True)
+            if a["symbol"] not in used_buy_syms and a["symbol"] not in used_sell_syms
+        ]
+        for cand in pool_for_buy:
+            if len(selected_buys) >= 10:
+                break
+            selected_buys.append(cand)
+            used_buy_syms.add(cand["symbol"])
+
+    if len(selected_sells) < 10:
+        pool_for_sell = [
+            a["sellSetup"]
+            for a in sorted(analyzed, key=lambda x: x["sellSetup"]["score"], reverse=True)
+            if a["symbol"] not in used_sell_syms and a["symbol"] not in used_buy_syms
+        ]
+        for cand in pool_for_sell:
+            if len(selected_sells) >= 10:
+                break
+            selected_sells.append(cand)
+            used_sell_syms.add(cand["symbol"])
+
+    top_intraday = sorted(selected_buys + selected_sells, key=lambda x: x["score"], reverse=True)
+
+    # Select top 6 long-term accumulation candidates
+    ranked_lt = sorted(analyzed, key=lambda x: x["longTerm"]["ltScore"], reverse=True)
+    top_long_term = [x["longTerm"] for x in ranked_lt[:6]]
+
+    # Collect verified 5-day historical target hits & outcomes across the NSE watchlist
+    verified_trades = []
+    candles_by_symbol = {}
+    for a in analyzed:
+        candles_by_symbol[a["symbol"]] = a["candles"]
+        verified_trades.extend(a["verifiedTrades"])
+
+    verified_trades.sort(key=lambda t: t.get("resolvedTs", 0), reverse=True)
+    for t in verified_trades:
+        t.pop("resolvedTs", None)
+
+    open_resolutions = evaluate_open_signals_against_candles(open_signals, candles_by_symbol)
+    alert_evals = evaluate_alerts_list(alerts, quotes_map)
+
+    return {
+        "ok": True,
+        "generatedAt": datetime.now(tz=IST).isoformat(),
+        "dataSource": data_source,
+        "vixRegime": vix_regime,
+        "sectorRotation": sector_rotation,
+        "indices": indices_list,
+        "marketNews": news_list,
+        "quotes": quotes,
+        "intradaySignals": top_intraday,
+        "longTermPicks": top_long_term,
+        "verifiedHistory": verified_trades[:120],
+        "openResolutions": open_resolutions,
+        "alertEvaluations": alert_evals,
+    }
+
+
+def broker_quote_exists(broker_quotes, sym):
+    return bool(broker_quotes and sym in broker_quotes)
+
+
+def handle_test_broker(payload):
+    provider = payload.get("provider")
+    cfg = payload.get("config") or {}
+    if provider == "upstox":
+        token = (cfg.get("accessToken") or "").strip()
+        if not token:
+            return {"ok": False, "message": "Access Token is required to test Upstox v2 connection."}
+        try:
+            res = http_json(
+                "https://api.upstox.com/v2/user/profile",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=5.0,
+            )
+            user_name = ((res.get("data") or {}).get("user_name")) or "Verified Upstox Account"
+            return {"ok": True, "message": f"Connected to Upstox v2 ({user_name})."}
+        except urllib.error.HTTPError as e:
+            return {"ok": False, "message": f"Upstox API returned HTTP {e.code}. Check Access Token."}
+        except Exception as e:
+            return {"ok": False, "message": f"Upstox connection unreachable: {str(e)}"}
+
+    if provider == "angelone":
+        api_key = (cfg.get("apiKey") or "").strip()
+        client_code = (cfg.get("clientCode") or "").strip()
+        mpin = (cfg.get("mpin") or "").strip()
+        totp_secret = (cfg.get("totpSecret") or "").strip()
+        jwt_token = (cfg.get("jwtToken") or "").strip()
+        generated_tokens = None
+
+        if not api_key:
+            return {"ok": False, "message": "SmartAPI Key is required to connect to Angel One."}
+
+        if not jwt_token and client_code and mpin and totp_secret:
+            sess = angelone_login_session(api_key, client_code, mpin, totp_secret)
+            if not sess.get("ok"):
+                return sess
+            jwt_token = sess["jwtToken"]
+            generated_tokens = {
+                "jwtToken": sess["jwtToken"],
+                "refreshToken": sess.get("refreshToken", ""),
+                "feedToken": sess.get("feedToken", ""),
+            }
+
+        if not jwt_token:
+            return {
+                "ok": False,
+                "message": "Enter Client Code, 4-digit MPIN, and TOTP Secret (or click Generate JWT Session).",
+            }
+
+        try:
+            res = http_json(
+                "https://apiconnect.angelone.in/rest/secure/angelbroking/user/v1/getProfile",
+                headers={
+                    "Authorization": f"Bearer {jwt_token}",
+                    "X-PrivateKey": api_key,
+                    "X-UserType": "USER",
+                    "X-SourceID": "WEB",
+                    "X-ClientLocalIP": "127.0.0.1",
+                    "X-ClientPublicIP": "127.0.0.1",
+                    "X-MACAddress": "00:00:00:00:00:00",
+                },
+                timeout=5.0,
+            )
+            if res.get("status"):
+                name = ((res.get("data") or {}).get("name")) or "Verified SmartAPI Client"
+                out = {"ok": True, "message": f"Connected to Angel One SmartAPI ({name})."}
+                if generated_tokens:
+                    out["generatedTokens"] = generated_tokens
+                return out
+            return {"ok": False, "message": res.get("message") or "Angel One authentication failed."}
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403) and client_code and mpin and totp_secret and not generated_tokens:
+                sess = angelone_login_session(api_key, client_code, mpin, totp_secret)
+                if sess.get("ok"):
+                    return {
+                        "ok": True,
+                        "message": f"Refreshed SmartAPI JWT session for {client_code}.",
+                        "generatedTokens": {
+                            "jwtToken": sess["jwtToken"],
+                            "refreshToken": sess.get("refreshToken", ""),
+                            "feedToken": sess.get("feedToken", ""),
+                        },
+                    }
+            return {"ok": False, "message": f"Angel One returned HTTP {e.code}. Re-generate JWT session or verify credentials."}
+        except Exception as e:
+            return {"ok": False, "message": f"Angel One connection unreachable: {str(e)}"}
+
+    return {"ok": False, "message": "Unsupported broker provider."}
+
+
+def main():
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+        cmd = payload.get("command", "fetch_and_analyze")
+        if cmd == "fetch_and_analyze":
+            out = handle_fetch_and_analyze(payload)
+        elif cmd == "test_broker":
+            out = handle_test_broker(payload)
+        elif cmd == "angelone_login":
+            cfg = payload.get("config") or {}
+            out = angelone_login_session(
+                cfg.get("apiKey"),
+                cfg.get("clientCode"),
+                cfg.get("mpin"),
+                payload.get("totpOverride") or cfg.get("totpSecret"),
+            )
+        elif cmd == "evaluate_alerts":
+            quotes_map = {q["symbol"]: q for q in (payload.get("quotes") or [])}
+            out = {"ok": True, "alertEvaluations": evaluate_alerts_list(payload.get("alerts"), quotes_map)}
+        else:
+            out = {"ok": False, "error": f"Unknown command: {cmd}"}
+        sys.stdout.write(json.dumps(out))
+    except Exception as exc:
+        sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

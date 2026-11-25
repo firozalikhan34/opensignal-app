@@ -1,0 +1,284 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface UserRecord {
+  id: string;
+  name: string;
+  email: string;
+  passwordHash: string;
+  role: 'admin' | 'user';
+  status: 'active' | 'suspended';
+  pushEnabled: boolean;
+  createdAt: string;
+}
+
+export interface UpstoxBrokerConfig {
+  enabled: boolean;
+  apiKey: string;
+  apiSecret: string;
+  accessToken: string;
+  redirectUri: string;
+  lastTestedAt: string | null;
+  lastStatus: string | null;
+}
+
+export interface AngelOneBrokerConfig {
+  enabled: boolean;
+  apiKey: string;
+  clientCode: string;
+  mpin: string;
+  jwtToken: string;
+  refreshToken: string;
+  feedToken: string;
+  totpSecret: string;
+  lastTestedAt: string | null;
+  lastStatus: string | null;
+}
+
+export interface BrokerConfigs {
+  upstox: UpstoxBrokerConfig;
+  angelone: AngelOneBrokerConfig;
+}
+
+export interface UserAlertRecord {
+  id: string;
+  userId: string;
+  symbol: string;
+  companyName: string;
+  side: 'BUY' | 'SELL';
+  condition:
+    | 'price_above'
+    | 'price_below'
+    | 'rsi_below'
+    | 'rsi_above'
+    | 'macd_bullish'
+    | 'macd_bearish'
+    | 'vwap_breakout'
+    | 'vwap_breakdown';
+  threshold: number;
+  active: boolean;
+  triggered: boolean;
+  lastMessage: string;
+  lastTriggeredAt: string | null;
+  createdAt: string;
+}
+
+export interface GroundingSource {
+  title: string;
+  uri: string;
+}
+
+export interface MorningBrief {
+  headline: string;
+  marketBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL_VOLATILE';
+  niftyOutlook: string;
+  globalCues: string;
+  volatilityWarning: string;
+  keyCatalysts: string[];
+  signalInsights: Record<
+    string,
+    {
+      newsCatalyst: string;
+      macroFactor: string;
+      riskNote: string;
+      sentimentScore?: number;
+      sentimentLabel?: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+      eventRisk?: 'LOW' | 'ELEVATED' | 'HIGH_EVENT_RISK';
+      eventReason?: string;
+    }
+  >;
+  longTermThemes: Record<string, string>;
+  groundingSources: GroundingSource[];
+  generatedAt: string;
+  engineStatus: 'gemini_live' | 'python_technical_only';
+  engineNote?: string;
+}
+
+export interface SignalOutcomeRecord {
+  id: string;
+  dateIST: string;
+  entryTimeIST?: string;
+  hitTimeIST?: string | null;
+  symbol: string;
+  name?: string;
+  sector?: string;
+  direction: 'BUY' | 'SELL';
+  entryPrice: number;
+  targetPrice1: number;
+  targetPrice2?: number;
+  stopLoss: number;
+  backtestWinRate: number;
+  score?: number;
+  conviction?: 'HIGH' | 'MODERATE';
+  status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT';
+  hitLevel?: 'TARGET_1' | 'TARGET_2' | 'STOP_LOSS' | null;
+  hitPrice: number | null;
+  gainPct?: number | null;
+  returnR: number | null;
+  createdAt: string;
+  resolvedAt: string | null;
+  source?: 'LIVE' | 'VERIFIED_5D';
+}
+
+export interface StoreData {
+  users: UserRecord[];
+  brokers: BrokerConfigs;
+  alerts: UserAlertRecord[];
+  signalHistory: SignalOutcomeRecord[];
+  researchLog: Array<{
+    id: string;
+    timestamp: string;
+    dataSource: string;
+    signalCount: number;
+    marketBias: string;
+    note: string;
+  }>;
+}
+
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const STORE_PATH = path.join(DATA_DIR, 'store.json');
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  const keyBuf = Buffer.from(keyHex, 'hex');
+  const derivedBuf = crypto.scryptSync(password, salt, 64);
+  if (keyBuf.length !== derivedBuf.length) return false;
+  return crypto.timingSafeEqual(keyBuf, derivedBuf);
+}
+
+function createInitialStore(): StoreData {
+  const adminPass = process.env.ADMIN_DEMO_PASSWORD || 'Admin@2026!';
+  const userPass = process.env.USER_DEMO_PASSWORD || 'Trader@2026!';
+  const now = new Date().toISOString();
+
+  return {
+    users: [
+      {
+        id: 'usr_admin_1',
+        name: 'System Administrator',
+        email: 'admin@signaldesk.in',
+        passwordHash: hashPassword(adminPass),
+        role: 'admin',
+        status: 'active',
+        pushEnabled: true,
+        createdAt: now,
+      },
+      {
+        id: 'usr_trader_1',
+        name: 'Aarav Mehta',
+        email: 'trader@signaldesk.in',
+        passwordHash: hashPassword(userPass),
+        role: 'user',
+        status: 'active',
+        pushEnabled: true,
+        createdAt: now,
+      },
+    ],
+    brokers: {
+      upstox: {
+        enabled: false,
+        apiKey: '',
+        apiSecret: '',
+        accessToken: '',
+        redirectUri: '',
+        lastTestedAt: null,
+        lastStatus: 'Not configured',
+      },
+      angelone: {
+        enabled: false,
+        apiKey: '',
+        clientCode: '',
+        mpin: '',
+        jwtToken: '',
+        refreshToken: '',
+        feedToken: '',
+        totpSecret: '',
+        lastTestedAt: null,
+        lastStatus: 'Not configured',
+      },
+    },
+    alerts: [
+      {
+        id: 'alt_seed_1',
+        userId: 'usr_trader_1',
+        symbol: 'RELIANCE',
+        companyName: 'Reliance Industries Ltd',
+        side: 'BUY',
+        condition: 'vwap_breakout',
+        threshold: 0,
+        active: true,
+        triggered: false,
+        lastMessage: 'Monitoring intraday VWAP breakout',
+        lastTriggeredAt: null,
+        createdAt: now,
+      },
+      {
+        id: 'alt_seed_2',
+        userId: 'usr_trader_1',
+        symbol: 'HDFCBANK',
+        companyName: 'HDFC Bank Ltd',
+        side: 'SELL',
+        condition: 'rsi_above',
+        threshold: 70,
+        active: true,
+        triggered: false,
+        lastMessage: 'Monitoring RSI(14) >= 70 overbought threshold',
+        lastTriggeredAt: null,
+        createdAt: now,
+      },
+    ],
+    signalHistory: [],
+    researchLog: [],
+  };
+}
+
+let cachedStore: StoreData | null = null;
+
+export function readStore(): StoreData {
+  if (cachedStore) return cachedStore;
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(STORE_PATH)) {
+    const initial = createInitialStore();
+    fs.writeFileSync(STORE_PATH, JSON.stringify(initial, null, 2), 'utf8');
+    cachedStore = initial;
+    return initial;
+  }
+  const raw = fs.readFileSync(STORE_PATH, 'utf8');
+  const parsed = JSON.parse(raw) as StoreData;
+  if (!Array.isArray(parsed.signalHistory)) {
+    parsed.signalHistory = [];
+  }
+  if (parsed.brokers?.angelone) {
+    parsed.brokers.angelone.mpin = parsed.brokers.angelone.mpin || '';
+    parsed.brokers.angelone.refreshToken = parsed.brokers.angelone.refreshToken || '';
+  }
+  cachedStore = parsed;
+  return cachedStore;
+}
+
+export function writeStore(next: StoreData): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  cachedStore = next;
+  const tmpPath = `${STORE_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2), 'utf8');
+  fs.renameSync(tmpPath, STORE_PATH);
+}
+
+export function maskSecret(value: string): string {
+  if (!value) return '';
+  if (value.length <= 6) return '••••••';
+  return `${value.slice(0, 2)}••••••${value.slice(-4)}`;
+}

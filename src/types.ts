@@ -1,0 +1,317 @@
+export interface AuthUser {
+  id: string;
+  name: string;
+  email: string;
+  role: 'admin' | 'user';
+  status: 'active' | 'suspended';
+  pushEnabled: boolean;
+  createdAt: string;
+}
+
+export interface MarketQuote {
+  symbol: string;
+  name: string;
+  sector: string;
+  ltp: number;
+  open: number;
+  high: number;
+  low: number;
+  prevClose: number;
+  change: number;
+  changePct: number;
+  volume: number;
+  vwap: number;
+  rsi14: number;
+  macdHist: number;
+  macdLine: number;
+  macdSignal: number;
+  ema9: number;
+  ema21: number;
+  ema50: number;
+  volSurge: number;
+}
+
+export interface ChartBar {
+  time: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  ema9: number;
+  ema21: number;
+}
+
+export interface MtfConfluence {
+  tf15m: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  tf1h: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  tf1d: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  alignedCount: number;
+}
+
+export interface OptionStructure {
+  pcr: number;
+  maxPain: number;
+  callWall: number;
+  putWall: number;
+  oiBias: 'BULLISH_SUPPORT' | 'BEARISH_RESISTANCE' | 'BALANCED';
+  source: string;
+}
+
+export interface BacktestStats {
+  tradesTested: number;
+  wins: number;
+  losses: number;
+  winRatePct: number;
+  avgReturnR: number;
+  calibrationWeight: number;
+}
+
+export interface IntradaySignal {
+  symbol: string;
+  name: string;
+  sector: string;
+  direction: 'BUY' | 'SELL';
+  conviction: 'HIGH' | 'MODERATE';
+  score: number;
+  ltp: number;
+  entryPrice: number;
+  targetPrice1: number;
+  targetPrice2: number;
+  stopLoss: number;
+  riskRewardRatio: string;
+  atr14: number;
+  vwap: number;
+  rsi14: number;
+  macdHist: number;
+  ema9: number;
+  ema21: number;
+  volSurge: number;
+  pivotR1: number;
+  pivotS1: number;
+  bollingerUpper: number;
+  bollingerLower: number;
+  mtf?: MtfConfluence;
+  optionStructure?: OptionStructure;
+  backtest?: BacktestStats;
+  sectorRelativeStrength?: number;
+  sectorStatus?: 'LEADING' | 'LAGGING' | 'INLINE';
+  technicalReasons: string[];
+  chartBars: ChartBar[];
+}
+
+export interface LongTermPick {
+  symbol: string;
+  name: string;
+  sector: string;
+  ltScore: number;
+  ltp: number;
+  ema50Daily: number;
+  rsiDaily: number;
+  periodHigh: number;
+  periodLow: number;
+  drawdownFromHighPct: number;
+  accumulationLow: number;
+  accumulationHigh: number;
+  target12M: number;
+  structuralStopLoss: number;
+  upsidePct: number;
+  holdingHorizon: string;
+}
+
+export interface MorningBrief {
+  headline: string;
+  marketBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL_VOLATILE';
+  niftyOutlook: string;
+  globalCues: string;
+  volatilityWarning: string;
+  keyCatalysts: string[];
+  signalInsights: Record<
+    string,
+    {
+      newsCatalyst: string;
+      macroFactor: string;
+      riskNote: string;
+      sentimentScore?: number;
+      sentimentLabel?: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+      eventRisk?: 'LOW' | 'ELEVATED' | 'HIGH_EVENT_RISK';
+      eventReason?: string;
+    }
+  >;
+  longTermThemes: Record<string, string>;
+  groundingSources: Array<{ title: string; uri: string }>;
+  generatedAt: string;
+  engineStatus: 'gemini_live' | 'python_technical_only';
+}
+
+export type AlertCondition =
+  | 'price_above'
+  | 'price_below'
+  | 'rsi_below'
+  | 'rsi_above'
+  | 'macd_bullish'
+  | 'macd_bearish'
+  | 'vwap_breakout'
+  | 'vwap_breakdown';
+
+export interface UserAlert {
+  id: string;
+  userId: string;
+  symbol: string;
+  companyName: string;
+  side: 'BUY' | 'SELL';
+  condition: AlertCondition;
+  threshold: number;
+  active: boolean;
+  triggered: boolean;
+  lastMessage: string;
+  lastTriggeredAt: string | null;
+  createdAt: string;
+}
+
+export interface IndexQuote {
+  symbol: string;
+  label: string;
+  exchange: string;
+  ltp: number;
+  prevClose: number;
+  change: number;
+  changePct: number;
+  high: number;
+  low: number;
+  sparkline: number[];
+}
+
+export interface MarketNewsItem {
+  title: string;
+  uri: string;
+  source: string;
+  publishedAt: string;
+}
+
+export interface VixRegime {
+  value: number;
+  changePct: number;
+  regime: 'LOW_VOL' | 'NORMAL_VOL' | 'HIGH_VOL';
+  slMultiplier: number;
+  positionSizeMultiplier: number;
+  advisory: string;
+  source: string;
+}
+
+export interface SectorRotationItem {
+  sector: string;
+  avgChangePct: number;
+  relativeStrength: number;
+  status: 'LEADING' | 'LAGGING' | 'INLINE';
+}
+
+export interface SignalOutcomeItem {
+  id: string;
+  dateIST: string;
+  entryTimeIST?: string;
+  hitTimeIST?: string | null;
+  symbol: string;
+  name?: string;
+  sector?: string;
+  direction: 'BUY' | 'SELL';
+  entryPrice: number;
+  targetPrice1: number;
+  targetPrice2?: number;
+  stopLoss: number;
+  backtestWinRate: number;
+  score?: number;
+  conviction?: 'HIGH' | 'MODERATE';
+  status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT';
+  hitLevel?: 'TARGET_1' | 'TARGET_2' | 'STOP_LOSS' | null;
+  hitPrice: number | null;
+  gainPct?: number | null;
+  returnR: number | null;
+  createdAt: string;
+  resolvedAt: string | null;
+  source?: 'LIVE' | 'VERIFIED_5D';
+}
+
+export interface SignalTrackRecord {
+  history: SignalOutcomeItem[];
+  verifiedHistory?: SignalOutcomeItem[];
+  summary: {
+    totalTracked: number;
+    resolvedCount: number;
+    targetHits: number;
+    target1Hits?: number;
+    target2Hits?: number;
+    slHits: number;
+    winRatePct: number | null;
+    netR: number;
+    buyTargetHits?: number;
+    sellTargetHits?: number;
+    verifiedTargetHits?: number;
+  };
+}
+
+export interface DashboardPayload {
+  generatedAt: string;
+  dataSource: string;
+  vixRegime?: VixRegime;
+  sectorRotation?: SectorRotationItem[];
+  signalTrackRecord?: SignalTrackRecord;
+  indices: IndexQuote[];
+  marketNews: MarketNewsItem[];
+  quotes: MarketQuote[];
+  intradaySignals: IntradaySignal[];
+  longTermPicks: LongTermPick[];
+  morningBrief: MorningBrief | null;
+  briefError: string | null;
+  researchRunning: boolean;
+  alerts: UserAlert[];
+  newlyTriggered: UserAlert[];
+}
+
+export interface BrokerOverview {
+  upstox: {
+    enabled: boolean;
+    apiKeyMasked: string;
+    apiSecretMasked: string;
+    accessTokenMasked: string;
+    hasApiKey: boolean;
+    hasAccessToken: boolean;
+    redirectUri: string;
+    lastTestedAt: string | null;
+    lastStatus: string | null;
+  };
+  angelone: {
+    enabled: boolean;
+    apiKeyMasked: string;
+    clientCode: string;
+    jwtTokenMasked: string;
+    feedTokenMasked: string;
+    totpSecretMasked: string;
+    hasApiKey: boolean;
+    hasMpin: boolean;
+    hasTotpSecret: boolean;
+    hasJwtToken: boolean;
+    hasFeedToken: boolean;
+    lastTestedAt: string | null;
+    lastStatus: string | null;
+  };
+}
+
+export interface AdminOverview {
+  totalUsers: number;
+  activeUsers: number;
+  totalAlerts: number;
+  upstoxEnabled: boolean;
+  angeloneEnabled: boolean;
+  dataSource: string;
+  lastResearchAt: string | null;
+  geminiStatus: string;
+  researchLog: Array<{
+    id: string;
+    timestamp: string;
+    dataSource: string;
+    signalCount: number;
+    marketBias: string;
+    note: string;
+  }>;
+}

@@ -1,0 +1,1124 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import { createServer as createViteServer } from 'vite';
+import {
+  createAuthToken,
+  requireAdmin,
+  requireAuth,
+  sanitizeUser,
+  type AuthenticatedRequest,
+} from './server/auth.ts';
+import { generateMorningResearch } from './server/geminiResearch.ts';
+import { runPythonEngine } from './server/pythonBridge.ts';
+import {
+  hashPassword,
+  maskSecret,
+  readStore,
+  verifyPassword,
+  writeStore,
+  type MorningBrief,
+  type UserAlertRecord,
+  type UserRecord,
+} from './server/storage.ts';
+
+interface IndexQuoteOutput {
+  symbol: string;
+  label: string;
+  exchange: string;
+  ltp: number;
+  prevClose: number;
+  change: number;
+  changePct: number;
+  high: number;
+  low: number;
+  sparkline: number[];
+}
+
+interface MarketNewsItem {
+  title: string;
+  uri: string;
+  source: string;
+  publishedAt: string;
+}
+
+interface VixRegimeOutput {
+  value: number;
+  changePct: number;
+  regime: 'LOW_VOL' | 'NORMAL_VOL' | 'HIGH_VOL';
+  slMultiplier: number;
+  positionSizeMultiplier: number;
+  advisory: string;
+  source: string;
+}
+
+interface SectorRotationItem {
+  sector: string;
+  avgChangePct: number;
+  relativeStrength: number;
+  status: 'LEADING' | 'LAGGING' | 'INLINE';
+}
+
+interface PythonAnalysisOutput {
+  ok: boolean;
+  generatedAt: string;
+  dataSource: string;
+  vixRegime?: VixRegimeOutput;
+  sectorRotation?: SectorRotationItem[];
+  indices: IndexQuoteOutput[];
+  marketNews?: MarketNewsItem[];
+  quotes: Array<Record<string, unknown> & { symbol: string; name: string; ltp: number }>;
+  intradaySignals: Array<Record<string, unknown> & {
+    symbol: string;
+    name: string;
+    sector: string;
+    direction: 'BUY' | 'SELL';
+    conviction?: 'HIGH' | 'MODERATE';
+    score?: number;
+    ltp: number;
+    entryPrice: number;
+    targetPrice1: number;
+    targetPrice2: number;
+    stopLoss: number;
+    rsi14: number;
+    macdHist: number;
+    vwap: number;
+    volSurge: number;
+    mtf?: { alignedCount: number };
+    backtest?: { winRatePct: number };
+    optionStructure?: { pcr: number };
+    sectorStatus?: string;
+  }>;
+  longTermPicks: Array<Record<string, unknown> & {
+    symbol: string;
+    name: string;
+    sector: string;
+    ltp: number;
+    drawdownFromHighPct: number;
+  }>;
+  verifiedHistory?: Array<{
+    id: string;
+    dateIST: string;
+    entryTimeIST?: string;
+    hitTimeIST?: string | null;
+    symbol: string;
+    name?: string;
+    sector?: string;
+    direction: 'BUY' | 'SELL';
+    entryPrice: number;
+    targetPrice1: number;
+    targetPrice2?: number;
+    stopLoss: number;
+    backtestWinRate: number;
+    status: 'TARGET_HIT' | 'SL_HIT';
+    hitLevel?: 'TARGET_1' | 'TARGET_2' | 'STOP_LOSS';
+    hitPrice: number;
+    gainPct?: number;
+    returnR: number;
+    createdAt: string;
+    resolvedAt: string;
+    source?: 'VERIFIED_5D';
+  }>;
+  openResolutions?: Array<{
+    id: string;
+    status: 'TARGET_HIT' | 'SL_HIT';
+    hitLevel?: 'TARGET_1' | 'TARGET_2' | 'STOP_LOSS';
+    hitPrice: number;
+    gainPct: number;
+    returnR: number;
+    resolvedAt: string;
+  }>;
+  alertEvaluations: Array<{
+    alertId: string;
+    symbol: string;
+    side: 'BUY' | 'SELL';
+    condition: string;
+    triggered: boolean;
+    actualValue: number;
+    message: string;
+  }>;
+  error?: string;
+}
+
+const VALID_ALERT_CONDITIONS = new Set([
+  'price_above',
+  'price_below',
+  'rsi_below',
+  'rsi_above',
+  'macd_bullish',
+  'macd_bearish',
+  'vwap_breakout',
+  'vwap_breakdown',
+]);
+
+let cachedMarket: PythonAnalysisOutput | null = null;
+let cachedMarketAt = 0;
+let marketInFlight: Promise<PythonAnalysisOutput> | null = null;
+
+let cachedNews: MarketNewsItem[] = [];
+let cachedBrief: MorningBrief | null = null;
+let cachedBriefError: string | null = null;
+let geminiCooldownUntil = 0;
+let researchInFlight: Promise<void> | null = null;
+
+async function getFreshMarketAnalysis(force = false, includeNews = false): Promise<PythonAnalysisOutput> {
+  const now = Date.now();
+  if (!force && !includeNews && cachedMarket && now - cachedMarketAt < 15000) {
+    return cachedMarket;
+  }
+  if (marketInFlight && !includeNews) {
+    return marketInFlight;
+  }
+
+  const exec = (async () => {
+    const store = readStore();
+    const openSignals = store.signalHistory
+      .filter((h) => h.status === 'OPEN')
+      .map((h) => ({
+        id: h.id,
+        symbol: h.symbol,
+        direction: h.direction,
+        entryPrice: h.entryPrice,
+        targetPrice1: h.targetPrice1,
+        targetPrice2: h.targetPrice2,
+        stopLoss: h.stopLoss,
+        status: h.status,
+        hitLevel: h.hitLevel,
+        hitPrice: h.hitPrice,
+        createdAt: h.createdAt,
+      }));
+    const result = await runPythonEngine<PythonAnalysisOutput>({
+      command: 'fetch_and_analyze',
+      brokers: store.brokers,
+      alerts: [],
+      openSignals,
+      includeNews,
+    });
+    if (!result.ok) {
+      throw new Error(result.error || 'Python analysis failed');
+    }
+    if (result.marketNews && result.marketNews.length > 0) {
+      cachedNews = result.marketNews;
+    }
+    cachedMarket = result;
+    cachedMarketAt = Date.now();
+    return result;
+  })();
+
+  if (!includeNews) {
+    marketInFlight = exec;
+  }
+
+  try {
+    return await exec;
+  } finally {
+    if (!includeNews) {
+      marketInFlight = null;
+    }
+  }
+}
+
+async function runBackgroundResearchPipeline(forceMarket = false, manualTrigger = false): Promise<void> {
+  if (researchInFlight) {
+    return researchInFlight;
+  }
+  if (!manualTrigger && Date.now() < geminiCooldownUntil) {
+    return;
+  }
+  researchInFlight = (async () => {
+    try {
+      const market = await getFreshMarketAnalysis(forceMarket, true);
+      const newsToUse = (market.marketNews && market.marketNews.length > 0) ? market.marketNews : cachedNews;
+      const { brief, error, isRateLimited } = await generateMorningResearch(
+        market.intradaySignals.map((s) => ({
+          symbol: s.symbol,
+          name: s.name,
+          sector: s.sector,
+          direction: s.direction,
+          ltp: s.ltp,
+          rsi14: s.rsi14,
+          macdHist: s.macdHist,
+          vwap: s.vwap,
+          volSurge: s.volSurge,
+          mtfAligned: s.mtf?.alignedCount,
+          backtestWinRate: s.backtest?.winRatePct,
+          pcr: s.optionStructure?.pcr,
+          sectorStatus: s.sectorStatus,
+        })),
+        market.longTermPicks.map((p) => ({
+          symbol: p.symbol,
+          name: p.name,
+          sector: p.sector,
+          ltp: p.ltp,
+          drawdownFromHighPct: p.drawdownFromHighPct,
+        })),
+        (market.indices || []).map((idx) => ({
+          label: idx.label,
+          ltp: idx.ltp,
+          changePct: idx.changePct,
+        })),
+        newsToUse,
+        market.vixRegime,
+        market.sectorRotation || []
+      );
+
+      if (brief) {
+        cachedBrief = brief;
+        cachedBriefError = null;
+        geminiCooldownUntil = 0;
+      } else {
+        cachedBriefError = error || 'Gemini research unavailable';
+        if (isRateLimited) {
+          geminiCooldownUntil = Date.now() + 15 * 60 * 1000;
+        }
+      }
+
+      const store = readStore();
+      store.researchLog.unshift({
+        id: `res_${crypto.randomBytes(4).toString('hex')}`,
+        timestamp: new Date().toISOString(),
+        dataSource: market.dataSource,
+        signalCount: market.intradaySignals.length,
+        marketBias: brief ? brief.marketBias : 'TECHNICAL_ONLY',
+        note: brief
+          ? `Morning brief synthesized (${brief.groundingSources.length} sources)`
+          : `Python scan complete (${cachedBriefError})`,
+      });
+      store.researchLog = store.researchLog.slice(0, 25);
+      writeStore(store);
+    } catch (err) {
+      cachedBriefError = err instanceof Error ? err.message : 'Research pipeline error';
+    }
+  })();
+
+  try {
+    await researchInFlight;
+  } finally {
+    researchInFlight = null;
+  }
+}
+
+async function evaluateUserAlerts(userId: string, quotes: PythonAnalysisOutput['quotes']) {
+  const store = readStore();
+  const userAlerts = store.alerts.filter((a) => a.userId === userId);
+  if (userAlerts.length === 0) {
+    return { alerts: [], newlyTriggered: [] as UserAlertRecord[] };
+  }
+
+  const evalRes = await runPythonEngine<{
+    ok: boolean;
+    alertEvaluations: PythonAnalysisOutput['alertEvaluations'];
+  }>({
+    command: 'evaluate_alerts',
+    alerts: userAlerts,
+    quotes,
+  });
+
+  const newlyTriggered: UserAlertRecord[] = [];
+  let changed = false;
+
+  for (const ev of evalRes.alertEvaluations || []) {
+    const idx = store.alerts.findIndex((a) => a.id === ev.alertId && a.userId === userId);
+    if (idx === -1) continue;
+    const alert = store.alerts[idx];
+    if (ev.triggered && !alert.triggered) {
+      alert.triggered = true;
+      alert.lastMessage = ev.message;
+      alert.lastTriggeredAt = new Date().toISOString();
+      newlyTriggered.push({ ...alert });
+      changed = true;
+    } else if (!ev.triggered && alert.triggered) {
+      alert.triggered = false;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    writeStore(store);
+  }
+
+  return {
+    alerts: store.alerts.filter((a) => a.userId === userId),
+    newlyTriggered,
+  };
+}
+
+function formatShortTimeIST(isoOrDate?: string | Date | null): string {
+  const d = isoOrDate ? new Date(isoOrDate) : new Date();
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+function syncSignalTrackRecord(market: PythonAnalysisOutput) {
+  const store = readStore();
+  const dateIST = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const quotesBySym = new Map(market.quotes.map((q) => [q.symbol, q]));
+  let changed = false;
+
+  // Record today's intraday signals (10 BUY + 10 SELL) once per dateIST + symbol + direction
+  for (const sig of market.intradaySignals) {
+    const exists = store.signalHistory.some(
+      (h) => h.dateIST === dateIST && h.symbol === sig.symbol && h.direction === sig.direction
+    );
+    if (!exists) {
+      const nowIso = new Date().toISOString();
+      store.signalHistory.unshift({
+        id: `sig_${crypto.randomBytes(4).toString('hex')}`,
+        dateIST,
+        entryTimeIST: formatShortTimeIST(nowIso),
+        hitTimeIST: null,
+        symbol: sig.symbol,
+        name: sig.name,
+        sector: sig.sector,
+        direction: sig.direction,
+        entryPrice: sig.entryPrice,
+        targetPrice1: sig.targetPrice1,
+        targetPrice2: sig.targetPrice2,
+        stopLoss: sig.stopLoss,
+        backtestWinRate: sig.backtest?.winRatePct ?? 55,
+        score: sig.score,
+        conviction: sig.conviction,
+        status: 'OPEN',
+        hitLevel: null,
+        hitPrice: null,
+        gainPct: null,
+        returnR: null,
+        createdAt: nowIso,
+        resolvedAt: null,
+        source: 'LIVE',
+      });
+      changed = true;
+    }
+  }
+
+  // Apply historical 15m NSE candle resolutions for open signals
+  const resMap = new Map((market.openResolutions || []).map((r) => [r.id, r]));
+  for (const item of store.signalHistory) {
+    if (!item.source) {
+      item.source = 'LIVE';
+      changed = true;
+    }
+    if (!item.entryTimeIST && item.createdAt) {
+      item.entryTimeIST = formatShortTimeIST(item.createdAt);
+      changed = true;
+    }
+    const qMeta = quotesBySym.get(item.symbol) as { name?: string; sector?: string } | undefined;
+    if (!item.name && qMeta?.name) {
+      item.name = qMeta.name;
+      changed = true;
+    }
+    if (!item.sector && qMeta?.sector) {
+      item.sector = qMeta.sector;
+      changed = true;
+    }
+
+    const res = resMap.get(item.id);
+    if (res && item.status === 'OPEN') {
+      item.status = res.status;
+      item.hitLevel = res.hitLevel || (res.status === 'TARGET_HIT' ? 'TARGET_1' : 'STOP_LOSS');
+      item.hitPrice = res.hitPrice;
+      item.gainPct = res.gainPct;
+      item.returnR = res.returnR;
+      item.resolvedAt = res.resolvedAt;
+      item.hitTimeIST = formatShortTimeIST(res.resolvedAt);
+      changed = true;
+    }
+  }
+
+  // Evaluate open outcomes (and Target 1 -> Target 2 extensions) against live market LTP
+  for (const item of store.signalHistory) {
+    if (item.status === 'SL_HIT') continue;
+    const q = quotesBySym.get(item.symbol);
+    if (!q) continue;
+    const ltp = q.ltp;
+    const riskUnit = Math.max(Math.abs(item.entryPrice - item.stopLoss), 0.01);
+    const t2 =
+      item.targetPrice2 ??
+      Number(
+        (item.direction === 'BUY'
+          ? item.targetPrice1 + Math.abs(item.targetPrice1 - item.entryPrice) * 0.54
+          : item.targetPrice1 - Math.abs(item.entryPrice - item.targetPrice1) * 0.54
+        ).toFixed(2)
+      );
+
+    if (item.direction === 'BUY') {
+      if (ltp >= t2 && item.hitLevel !== 'TARGET_2') {
+        const nowIso = new Date().toISOString();
+        item.status = 'TARGET_HIT';
+        item.hitLevel = 'TARGET_2';
+        item.hitPrice = ltp;
+        item.gainPct = Number((((ltp - item.entryPrice) / item.entryPrice) * 100).toFixed(2));
+        item.returnR = Number((Math.abs(ltp - item.entryPrice) / riskUnit).toFixed(2));
+        item.resolvedAt = nowIso;
+        item.hitTimeIST = formatShortTimeIST(nowIso);
+        changed = true;
+      } else if (item.status === 'OPEN' && ltp >= item.targetPrice1) {
+        const nowIso = new Date().toISOString();
+        item.status = 'TARGET_HIT';
+        item.hitLevel = 'TARGET_1';
+        item.hitPrice = ltp;
+        item.gainPct = Number((((ltp - item.entryPrice) / item.entryPrice) * 100).toFixed(2));
+        item.returnR = Number((Math.abs(item.targetPrice1 - item.entryPrice) / riskUnit).toFixed(2));
+        item.resolvedAt = nowIso;
+        item.hitTimeIST = formatShortTimeIST(nowIso);
+        changed = true;
+      } else if (item.status === 'OPEN' && ltp <= item.stopLoss) {
+        const nowIso = new Date().toISOString();
+        item.status = 'SL_HIT';
+        item.hitLevel = 'STOP_LOSS';
+        item.hitPrice = ltp;
+        item.gainPct = Number((((ltp - item.entryPrice) / item.entryPrice) * 100).toFixed(2));
+        item.returnR = -1.0;
+        item.resolvedAt = nowIso;
+        item.hitTimeIST = formatShortTimeIST(nowIso);
+        changed = true;
+      }
+    } else {
+      if (ltp <= t2 && item.hitLevel !== 'TARGET_2') {
+        const nowIso = new Date().toISOString();
+        item.status = 'TARGET_HIT';
+        item.hitLevel = 'TARGET_2';
+        item.hitPrice = ltp;
+        item.gainPct = Number((((item.entryPrice - ltp) / item.entryPrice) * 100).toFixed(2));
+        item.returnR = Number((Math.abs(item.entryPrice - ltp) / riskUnit).toFixed(2));
+        item.resolvedAt = nowIso;
+        item.hitTimeIST = formatShortTimeIST(nowIso);
+        changed = true;
+      } else if (item.status === 'OPEN' && ltp <= item.targetPrice1) {
+        const nowIso = new Date().toISOString();
+        item.status = 'TARGET_HIT';
+        item.hitLevel = 'TARGET_1';
+        item.hitPrice = ltp;
+        item.gainPct = Number((((item.entryPrice - ltp) / item.entryPrice) * 100).toFixed(2));
+        item.returnR = Number((Math.abs(item.entryPrice - item.targetPrice1) / riskUnit).toFixed(2));
+        item.resolvedAt = nowIso;
+        item.hitTimeIST = formatShortTimeIST(nowIso);
+        changed = true;
+      } else if (item.status === 'OPEN' && ltp >= item.stopLoss) {
+        const nowIso = new Date().toISOString();
+        item.status = 'SL_HIT';
+        item.hitLevel = 'STOP_LOSS';
+        item.hitPrice = ltp;
+        item.gainPct = Number((((item.entryPrice - ltp) / item.entryPrice) * 100).toFixed(2));
+        item.returnR = -1.0;
+        item.resolvedAt = nowIso;
+        item.hitTimeIST = formatShortTimeIST(nowIso);
+        changed = true;
+      }
+    }
+  }
+
+  store.signalHistory = store.signalHistory.slice(0, 200);
+  if (changed) {
+    writeStore(store);
+  }
+
+  const resolved = store.signalHistory.filter((h) => h.status !== 'OPEN');
+  const targetHits = resolved.filter((h) => h.status === 'TARGET_HIT').length;
+  const target1Hits = resolved.filter(
+    (h) => h.status === 'TARGET_HIT' && (!h.hitLevel || h.hitLevel === 'TARGET_1')
+  ).length;
+  const target2Hits = resolved.filter(
+    (h) => h.status === 'TARGET_HIT' && h.hitLevel === 'TARGET_2'
+  ).length;
+  const slHits = resolved.filter((h) => h.status === 'SL_HIT').length;
+  const buyTargetHits = resolved.filter(
+    (h) => h.status === 'TARGET_HIT' && h.direction === 'BUY'
+  ).length;
+  const sellTargetHits = resolved.filter(
+    (h) => h.status === 'TARGET_HIT' && h.direction === 'SELL'
+  ).length;
+  const netR = Number(
+    resolved.reduce((acc, cur) => acc + (cur.returnR ?? 0), 0).toFixed(2)
+  );
+  const winRatePct =
+    resolved.length > 0 ? Number(((targetHits / resolved.length) * 100).toFixed(1)) : null;
+
+  const verifiedHistory = market.verifiedHistory || [];
+  const verifiedTargetHits = verifiedHistory.filter((h) => h.status === 'TARGET_HIT').length;
+
+  return {
+    history: store.signalHistory.slice(0, 100),
+    verifiedHistory,
+    summary: {
+      totalTracked: store.signalHistory.length,
+      resolvedCount: resolved.length,
+      targetHits,
+      target1Hits,
+      target2Hits,
+      slHits,
+      winRatePct,
+      netR,
+      buyTargetHits,
+      sellTargetHits,
+      verifiedTargetHits,
+    },
+  };
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
+
+  // Auth routes
+  app.post('/api/auth/login', (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    if (!email || !password) {
+      res.status(400).json({ error: 'Email and password are required' });
+      return;
+    }
+    const store = readStore();
+    const user = store.users.find((u) => u.email.toLowerCase() === email);
+    if (!user || !verifyPassword(password, user.passwordHash)) {
+      res.status(401).json({ error: 'Invalid email or password' });
+      return;
+    }
+    if (user.status !== 'active') {
+      res.status(403).json({ error: 'Account is suspended. Contact an administrator.' });
+      return;
+    }
+    const token = createAuthToken(user);
+    res.json({ token, user: sanitizeUser(user) });
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ user: sanitizeUser(req.authUser!) });
+  });
+
+  app.patch('/api/auth/preferences', requireAuth, (req: AuthenticatedRequest, res) => {
+    const store = readStore();
+    const idx = store.users.findIndex((u) => u.id === req.authUser!.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    if (typeof req.body?.pushEnabled === 'boolean') {
+      store.users[idx].pushEnabled = req.body.pushEnabled;
+      writeStore(store);
+    }
+    res.json({ user: sanitizeUser(store.users[idx]) });
+  });
+
+  // Market & Signal Dashboard routes
+  app.get('/api/market/dashboard', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const market = await getFreshMarketAnalysis(false, cachedNews.length === 0);
+      if (!cachedBrief && !researchInFlight && Date.now() >= geminiCooldownUntil) {
+        void runBackgroundResearchPipeline(false, false);
+      }
+      const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, market.quotes);
+      const signalTrackRecord = syncSignalTrackRecord(market);
+
+      res.json({
+        generatedAt: market.generatedAt,
+        dataSource: market.dataSource,
+        vixRegime: market.vixRegime,
+        sectorRotation: market.sectorRotation || [],
+        signalTrackRecord,
+        indices: market.indices || [],
+        marketNews: cachedNews,
+        quotes: market.quotes,
+        intradaySignals: market.intradaySignals,
+        longTermPicks: market.longTermPicks,
+        morningBrief: cachedBrief,
+        briefError: cachedBriefError,
+        researchRunning: Boolean(researchInFlight),
+        alerts,
+        newlyTriggered,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load market dashboard' });
+    }
+  });
+
+  app.get('/api/market/ticks', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const market = await getFreshMarketAnalysis(false, false);
+      const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, market.quotes);
+      const signalTrackRecord = syncSignalTrackRecord(market);
+      res.json({
+        generatedAt: market.generatedAt,
+        dataSource: market.dataSource,
+        vixRegime: market.vixRegime,
+        sectorRotation: market.sectorRotation || [],
+        signalTrackRecord,
+        indices: market.indices || [],
+        marketNews: cachedNews,
+        quotes: market.quotes,
+        intradaySignals: market.intradaySignals,
+        morningBrief: cachedBrief,
+        briefError: cachedBriefError,
+        researchRunning: Boolean(researchInFlight),
+        alerts,
+        newlyTriggered,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Tick update failed' });
+    }
+  });
+
+  app.post('/api/market/refresh-research', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      await runBackgroundResearchPipeline(true, true);
+      const market = await getFreshMarketAnalysis(false, false);
+      const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, market.quotes);
+      const signalTrackRecord = syncSignalTrackRecord(market);
+      res.json({
+        generatedAt: market.generatedAt,
+        dataSource: market.dataSource,
+        vixRegime: market.vixRegime,
+        sectorRotation: market.sectorRotation || [],
+        signalTrackRecord,
+        indices: market.indices || [],
+        marketNews: cachedNews,
+        quotes: market.quotes,
+        intradaySignals: market.intradaySignals,
+        longTermPicks: market.longTermPicks,
+        morningBrief: cachedBrief,
+        briefError: cachedBriefError,
+        researchRunning: Boolean(researchInFlight),
+        alerts,
+        newlyTriggered,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to refresh research' });
+    }
+  });
+
+  app.post('/api/market/refresh-opportunities', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const market = await getFreshMarketAnalysis(true, false);
+      const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, market.quotes);
+      const signalTrackRecord = syncSignalTrackRecord(market);
+      res.json({
+        generatedAt: market.generatedAt,
+        dataSource: market.dataSource,
+        vixRegime: market.vixRegime,
+        sectorRotation: market.sectorRotation || [],
+        signalTrackRecord,
+        indices: market.indices || [],
+        marketNews: cachedNews,
+        quotes: market.quotes,
+        intradaySignals: market.intradaySignals,
+        longTermPicks: market.longTermPicks,
+        morningBrief: cachedBrief,
+        briefError: cachedBriefError,
+        researchRunning: Boolean(researchInFlight),
+        alerts,
+        newlyTriggered,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to refresh intraday opportunities',
+      });
+    }
+  });
+
+  // User Custom Alerts CRUD
+  app.get('/api/alerts', requireAuth, (req: AuthenticatedRequest, res) => {
+    const store = readStore();
+    res.json({
+      alerts: store.alerts.filter((a) => a.userId === req.authUser!.id),
+    });
+  });
+
+  app.post('/api/alerts', requireAuth, (req: AuthenticatedRequest, res) => {
+    const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+    const side = req.body?.side === 'SELL' ? 'SELL' : 'BUY';
+    const condition = String(req.body?.condition || '');
+    const threshold = Number(req.body?.threshold ?? 0);
+
+    if (!symbol || !VALID_ALERT_CONDITIONS.has(condition)) {
+      res.status(400).json({ error: 'Valid stock symbol and indicator condition are required' });
+      return;
+    }
+    if (Number.isNaN(threshold)) {
+      res.status(400).json({ error: 'Threshold must be a valid number' });
+      return;
+    }
+
+    const companyName = String(req.body?.companyName || symbol).slice(0, 80);
+    const store = readStore();
+    const newAlert: UserAlertRecord = {
+      id: `alt_${crypto.randomBytes(5).toString('hex')}`,
+      userId: req.authUser!.id,
+      symbol,
+      companyName,
+      side,
+      condition: condition as UserAlertRecord['condition'],
+      threshold,
+      active: true,
+      triggered: false,
+      lastMessage: `Watching ${symbol} (${condition.replace('_', ' ')})`,
+      lastTriggeredAt: null,
+      createdAt: new Date().toISOString(),
+    };
+
+    store.alerts.unshift(newAlert);
+    writeStore(store);
+    res.status(201).json({ alert: newAlert });
+  });
+
+  app.patch('/api/alerts/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const store = readStore();
+    const idx = store.alerts.findIndex(
+      (a) => a.id === req.params.id && a.userId === req.authUser!.id
+    );
+    if (idx === -1) {
+      res.status(404).json({ error: 'Alert not found' });
+      return;
+    }
+    if (typeof req.body?.active === 'boolean') {
+      store.alerts[idx].active = req.body.active;
+      if (!req.body.active) {
+        store.alerts[idx].triggered = false;
+      }
+    }
+    writeStore(store);
+    res.json({ alert: store.alerts[idx] });
+  });
+
+  app.delete('/api/alerts/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const store = readStore();
+    const before = store.alerts.length;
+    store.alerts = store.alerts.filter(
+      (a) => !(a.id === req.params.id && a.userId === req.authUser!.id)
+    );
+    if (store.alerts.length === before) {
+      res.status(404).json({ error: 'Alert not found' });
+      return;
+    }
+    writeStore(store);
+    res.json({ ok: true });
+  });
+
+  // Admin Console Routes (strictly requireAdmin)
+  app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+    const store = readStore();
+    res.json({
+      totalUsers: store.users.length,
+      activeUsers: store.users.filter((u) => u.status === 'active').length,
+      totalAlerts: store.alerts.length,
+      upstoxEnabled: store.brokers.upstox.enabled && Boolean(store.brokers.upstox.accessToken),
+      angeloneEnabled:
+        store.brokers.angelone.enabled &&
+        Boolean(store.brokers.angelone.apiKey) &&
+        (Boolean(store.brokers.angelone.jwtToken) ||
+          (Boolean(store.brokers.angelone.clientCode) &&
+            Boolean(store.brokers.angelone.mpin) &&
+            Boolean(store.brokers.angelone.totpSecret))),
+      dataSource: cachedMarket?.dataSource || 'Pending initialization',
+      lastResearchAt: cachedBrief?.generatedAt || cachedMarket?.generatedAt || null,
+      geminiStatus: cachedBrief ? 'connected' : cachedBriefError || 'pending',
+      researchLog: store.researchLog,
+    });
+  });
+
+  app.get('/api/admin/brokers', requireAdmin, (_req, res) => {
+    const { brokers } = readStore();
+    res.json({
+      upstox: {
+        enabled: brokers.upstox.enabled,
+        apiKeyMasked: maskSecret(brokers.upstox.apiKey),
+        apiSecretMasked: maskSecret(brokers.upstox.apiSecret),
+        accessTokenMasked: maskSecret(brokers.upstox.accessToken),
+        hasApiKey: Boolean(brokers.upstox.apiKey),
+        hasAccessToken: Boolean(brokers.upstox.accessToken),
+        redirectUri: brokers.upstox.redirectUri,
+        lastTestedAt: brokers.upstox.lastTestedAt,
+        lastStatus: brokers.upstox.lastStatus,
+      },
+      angelone: {
+        enabled: brokers.angelone.enabled,
+        apiKeyMasked: maskSecret(brokers.angelone.apiKey),
+        clientCode: brokers.angelone.clientCode,
+        jwtTokenMasked: maskSecret(brokers.angelone.jwtToken),
+        feedTokenMasked: maskSecret(brokers.angelone.feedToken),
+        totpSecretMasked: maskSecret(brokers.angelone.totpSecret),
+        hasApiKey: Boolean(brokers.angelone.apiKey),
+        hasMpin: Boolean(brokers.angelone.mpin),
+        hasTotpSecret: Boolean(brokers.angelone.totpSecret),
+        hasJwtToken: Boolean(brokers.angelone.jwtToken),
+        hasFeedToken: Boolean(brokers.angelone.feedToken),
+        lastTestedAt: brokers.angelone.lastTestedAt,
+        lastStatus: brokers.angelone.lastStatus,
+      },
+    });
+  });
+
+  app.put('/api/admin/brokers/upstox', requireAdmin, (req, res) => {
+    const store = readStore();
+    const cur = store.brokers.upstox;
+    cur.enabled = Boolean(req.body?.enabled);
+    if (typeof req.body?.apiKey === 'string' && req.body.apiKey.trim()) {
+      cur.apiKey = req.body.apiKey.trim();
+    }
+    if (typeof req.body?.apiSecret === 'string' && req.body.apiSecret.trim()) {
+      cur.apiSecret = req.body.apiSecret.trim();
+    }
+    if (typeof req.body?.accessToken === 'string' && req.body.accessToken.trim()) {
+      cur.accessToken = req.body.accessToken.trim();
+    }
+    if (typeof req.body?.redirectUri === 'string') {
+      cur.redirectUri = req.body.redirectUri.trim();
+    }
+    cur.lastStatus = cur.enabled ? 'Saved (pending verification)' : 'Disabled';
+    writeStore(store);
+    cachedMarket = null;
+    res.json({ ok: true, message: 'Upstox v2 API settings saved' });
+  });
+
+  app.put('/api/admin/brokers/angelone', requireAdmin, (req, res) => {
+    const store = readStore();
+    const cur = store.brokers.angelone;
+    cur.enabled = Boolean(req.body?.enabled);
+    if (typeof req.body?.apiKey === 'string' && req.body.apiKey.trim()) {
+      cur.apiKey = req.body.apiKey.trim();
+    }
+    if (typeof req.body?.clientCode === 'string') {
+      cur.clientCode = req.body.clientCode.trim();
+    }
+    if (typeof req.body?.mpin === 'string' && req.body.mpin.trim()) {
+      cur.mpin = req.body.mpin.trim();
+    }
+    if (typeof req.body?.jwtToken === 'string' && req.body.jwtToken.trim()) {
+      cur.jwtToken = req.body.jwtToken.trim();
+    }
+    if (typeof req.body?.feedToken === 'string' && req.body?.feedToken.trim()) {
+      cur.feedToken = req.body.feedToken.trim();
+    }
+    if (typeof req.body?.totpSecret === 'string' && req.body.totpSecret.trim()) {
+      cur.totpSecret = req.body.totpSecret.trim();
+    }
+    cur.lastStatus = cur.enabled
+      ? cur.jwtToken
+        ? 'Saved (JWT ready)'
+        : 'Saved (ready to generate JWT)'
+      : 'Disabled';
+    writeStore(store);
+    cachedMarket = null;
+    res.json({ ok: true, message: 'Angel One SmartAPI settings saved' });
+  });
+
+  app.post('/api/admin/brokers/angelone/generate-session', requireAdmin, async (req, res) => {
+    const store = readStore();
+    const cur = store.brokers.angelone;
+    if (typeof req.body?.apiKey === 'string' && req.body.apiKey.trim()) {
+      cur.apiKey = req.body.apiKey.trim();
+    }
+    if (typeof req.body?.clientCode === 'string' && req.body.clientCode.trim()) {
+      cur.clientCode = req.body.clientCode.trim();
+    }
+    if (typeof req.body?.mpin === 'string' && req.body.mpin.trim()) {
+      cur.mpin = req.body.mpin.trim();
+    }
+    if (typeof req.body?.totpSecret === 'string' && req.body.totpSecret.trim()) {
+      cur.totpSecret = req.body.totpSecret.trim();
+    }
+    const totpCode =
+      typeof req.body?.totpCode === 'string' ? req.body.totpCode.trim() : '';
+
+    try {
+      const loginRes = await runPythonEngine<{
+        ok: boolean;
+        message: string;
+        jwtToken?: string;
+        refreshToken?: string;
+        feedToken?: string;
+      }>({
+        command: 'angelone_login',
+        config: cur,
+        totpOverride: totpCode,
+      });
+
+      cur.lastTestedAt = new Date().toISOString();
+      if (loginRes.ok && loginRes.jwtToken) {
+        cur.jwtToken = loginRes.jwtToken;
+        cur.refreshToken = loginRes.refreshToken || '';
+        cur.feedToken = loginRes.feedToken || cur.feedToken;
+        cur.lastStatus = loginRes.message;
+        writeStore(store);
+        cachedMarket = null;
+        res.json({
+          ok: true,
+          message: `${loginRes.message} JWT & Feed Token saved automatically.`,
+        });
+        return;
+      }
+
+      cur.lastStatus = loginRes.message;
+      writeStore(store);
+      res.json({ ok: false, message: loginRes.message });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Session generation failed',
+      });
+    }
+  });
+
+  app.post('/api/admin/brokers/:provider/test', requireAdmin, async (req, res) => {
+    const provider = req.params.provider;
+    if (provider !== 'upstox' && provider !== 'angelone') {
+      res.status(400).json({ ok: false, message: 'Unknown broker provider' });
+      return;
+    }
+    const store = readStore();
+    const config = store.brokers[provider];
+    try {
+      const testRes = await runPythonEngine<{
+        ok: boolean;
+        message: string;
+        generatedTokens?: { jwtToken?: string; refreshToken?: string; feedToken?: string };
+      }>({
+        command: 'test_broker',
+        provider,
+        config,
+      });
+      if (provider === 'angelone' && testRes.generatedTokens?.jwtToken) {
+        store.brokers.angelone.jwtToken = testRes.generatedTokens.jwtToken;
+        store.brokers.angelone.refreshToken = testRes.generatedTokens.refreshToken || '';
+        if (testRes.generatedTokens.feedToken) {
+          store.brokers.angelone.feedToken = testRes.generatedTokens.feedToken;
+        }
+        cachedMarket = null;
+      }
+      config.lastTestedAt = new Date().toISOString();
+      config.lastStatus = testRes.message;
+      writeStore(store);
+      res.json({ ok: testRes.ok, message: testRes.message });
+    } catch (err) {
+      res.status(500).json({ ok: false, message: err instanceof Error ? err.message : 'Test failed' });
+    }
+  });
+
+  app.get('/api/admin/users', requireAdmin, (_req, res) => {
+    const store = readStore();
+    res.json({ users: store.users.map(sanitizeUser) });
+  });
+
+  app.post('/api/admin/users', requireAdmin, (req, res) => {
+    const name = String(req.body?.name || '').trim();
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const role = req.body?.role === 'admin' ? 'admin' : 'user';
+
+    if (!name || !email || !email.includes('@') || password.length < 6) {
+      res.status(400).json({ error: 'Name, valid email, and password (min 6 chars) are required' });
+      return;
+    }
+
+    const store = readStore();
+    if (store.users.some((u) => u.email.toLowerCase() === email)) {
+      res.status(409).json({ error: 'A user with this email already exists' });
+      return;
+    }
+
+    const created: UserRecord = {
+      id: `usr_${crypto.randomBytes(5).toString('hex')}`,
+      name,
+      email,
+      passwordHash: hashPassword(password),
+      role,
+      status: 'active',
+      pushEnabled: true,
+      createdAt: new Date().toISOString(),
+    };
+    store.users.unshift(created);
+    writeStore(store);
+    res.status(201).json({ user: sanitizeUser(created) });
+  });
+
+  app.patch('/api/admin/users/:id', requireAdmin, (req: AuthenticatedRequest, res) => {
+    const store = readStore();
+    const idx = store.users.findIndex((u) => u.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    if (req.body?.status === 'active' || req.body?.status === 'suspended') {
+      if (store.users[idx].id === req.authUser!.id && req.body.status === 'suspended') {
+        res.status(400).json({ error: 'Cannot suspend your own active admin account' });
+        return;
+      }
+      store.users[idx].status = req.body.status;
+    }
+    if (req.body?.role === 'admin' || req.body?.role === 'user') {
+      store.users[idx].role = req.body.role;
+    }
+    if (typeof req.body?.password === 'string' && req.body.password.length >= 6) {
+      store.users[idx].passwordHash = hashPassword(req.body.password);
+    }
+    writeStore(store);
+    res.json({ user: sanitizeUser(store.users[idx]) });
+  });
+
+  app.delete('/api/admin/users/:id', requireAdmin, (req: AuthenticatedRequest, res) => {
+    if (req.params.id === req.authUser!.id) {
+      res.status(400).json({ error: 'Cannot delete your own admin account' });
+      return;
+    }
+    const store = readStore();
+    const before = store.users.length;
+    store.users = store.users.filter((u) => u.id !== req.params.id);
+    if (store.users.length === before) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    store.alerts = store.alerts.filter((a) => a.userId !== req.params.id);
+    writeStore(store);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/research/run', requireAdmin, async (_req, res) => {
+    await runBackgroundResearchPipeline(true, true);
+    const store = readStore();
+    res.json({
+      ok: true,
+      brief: cachedBrief,
+      briefError: cachedBriefError,
+      researchLog: store.researchLog,
+    });
+  });
+
+  // Vite dev middleware or production static assets
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const PORT = 3000;
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`SignalDesk server running on http://0.0.0.0:${PORT}`);
+    // Warm up background Python + Gemini research pipeline for immediate morning dashboard readiness
+    void runBackgroundResearchPipeline(false);
+    // Periodic background refresh every 15 minutes
+    setInterval(() => {
+      void runBackgroundResearchPipeline(true);
+    }, 15 * 60 * 1000);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
