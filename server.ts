@@ -163,6 +163,150 @@ let cachedBriefError: string | null = null;
 let geminiCooldownUntil = 0;
 let researchInFlight: Promise<void> | null = null;
 
+interface LiveTickerPayload {
+  ok: boolean;
+  generatedAt: string;
+  dataSource: string;
+  indices: Array<{
+    symbol: string;
+    label: string;
+    exchange: string;
+    ltp: number;
+    prevClose: number;
+    change: number;
+    changePct: number;
+    high: number;
+    low: number;
+    sparkline?: number[];
+  }>;
+  quoteTicks: Array<{
+    symbol: string;
+    ltp: number;
+    prevClose: number;
+    change: number;
+    changePct: number;
+    high: number;
+    low: number;
+    volume: number;
+  }>;
+}
+
+const sseClients = new Set<express.Response>();
+let liveTickerTimer: ReturnType<typeof setInterval> | null = null;
+let liveTickInFlight = false;
+
+function mergeIndicesWithSparkline(
+  prevIndices: IndexQuoteOutput[],
+  incoming: LiveTickerPayload['indices']
+): IndexQuoteOutput[] {
+  if (!incoming || incoming.length === 0) return prevIndices;
+  const incomingMap = new Map(incoming.map((idx) => [idx.symbol, idx]));
+  const baseList = prevIndices.length > 0 ? prevIndices : (incoming as IndexQuoteOutput[]);
+  return baseList.map((existing) => {
+    const next = incomingMap.get(existing.symbol);
+    if (!next) return existing;
+    const prevSpark = existing.sparkline || [];
+    let sparkline = next.sparkline && next.sparkline.length >= 4 ? next.sparkline : [...prevSpark];
+    if (sparkline.length === 0) {
+      sparkline = [next.ltp];
+    } else if (sparkline[sparkline.length - 1] !== next.ltp) {
+      sparkline = [...sparkline.slice(-19), next.ltp];
+    }
+    return {
+      ...existing,
+      ltp: next.ltp,
+      prevClose: next.prevClose,
+      change: next.change,
+      changePct: next.changePct,
+      high: Math.max(existing.high || next.high, next.high),
+      low: existing.low > 0 ? Math.min(existing.low, next.low) : next.low,
+      sparkline,
+    };
+  });
+}
+
+async function pumpLiveTickers(): Promise<void> {
+  if (sseClients.size === 0 || liveTickInFlight) return;
+  liveTickInFlight = true;
+  try {
+    const store = readStore();
+    const res = await runPythonEngine<LiveTickerPayload>(
+      {
+        command: 'fetch_live_tickers',
+        brokers: store.brokers,
+      },
+      5000
+    );
+    if (!res.ok) return;
+
+    let broadcastIndices: IndexQuoteOutput[] = (res.indices || []).map((idx) => ({
+      ...idx,
+      sparkline: idx.sparkline || [idx.ltp],
+    }));
+
+    if (cachedMarket) {
+      broadcastIndices = mergeIndicesWithSparkline(cachedMarket.indices || [], res.indices || []);
+      cachedMarket.indices = broadcastIndices;
+      cachedMarket.generatedAt = res.generatedAt;
+      if (res.dataSource) {
+        cachedMarket.dataSource = res.dataSource;
+      }
+
+      const tickMap = new Map((res.quoteTicks || []).map((t) => [t.symbol, t]));
+      for (const q of cachedMarket.quotes) {
+        const t = tickMap.get(q.symbol);
+        if (t) {
+          q.ltp = t.ltp;
+          q.change = t.change;
+          q.changePct = t.changePct;
+          q.high = t.high;
+          q.low = t.low;
+          if (t.volume > 0) q.volume = t.volume;
+        }
+      }
+      for (const sig of cachedMarket.intradaySignals) {
+        const t = tickMap.get(sig.symbol);
+        if (t) {
+          sig.ltp = t.ltp;
+        }
+      }
+    }
+
+    const frame = `event: tick\ndata: ${JSON.stringify({
+      generatedAt: res.generatedAt,
+      dataSource: res.dataSource,
+      indices: broadcastIndices,
+      quoteTicks: res.quoteTicks || [],
+    })}\n\n`;
+
+    for (const client of sseClients) {
+      try {
+        client.write(frame);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  } catch {
+    // Keep stream alive across transient upstream hiccups
+  } finally {
+    liveTickInFlight = false;
+  }
+}
+
+function ensureLiveTickerLoop(): void {
+  if (liveTickerTimer) return;
+  liveTickerTimer = setInterval(() => {
+    if (sseClients.size === 0) {
+      if (liveTickerTimer) {
+        clearInterval(liveTickerTimer);
+        liveTickerTimer = null;
+      }
+      return;
+    }
+    void pumpLiveTickers();
+  }, 1000);
+}
+
 async function getFreshMarketAnalysis(force = false, includeNews = false): Promise<PythonAnalysisOutput> {
   const now = Date.now();
   if (!force && !includeNews && cachedMarket && now - cachedMarketAt < 15000) {
@@ -665,6 +809,52 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Tick update failed' });
     }
+  });
+
+  // 1-second Server-Sent Events live stream for Nifty 50, Sensex, Bank Nifty & top tickers
+  app.get('/api/market/stream', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    sseClients.add(res);
+    ensureLiveTickerLoop();
+
+    if (cachedMarket) {
+      const initPayload = {
+        generatedAt: cachedMarket.generatedAt,
+        dataSource: cachedMarket.dataSource,
+        indices: cachedMarket.indices || [],
+        quoteTicks: cachedMarket.quotes.map((q) => ({
+          symbol: q.symbol,
+          ltp: q.ltp,
+          prevClose: Number((q as Record<string, unknown>).prevClose ?? q.ltp),
+          change: Number((q as Record<string, unknown>).change ?? 0),
+          changePct: Number((q as Record<string, unknown>).changePct ?? 0),
+          high: Number((q as Record<string, unknown>).high ?? q.ltp),
+          low: Number((q as Record<string, unknown>).low ?? q.ltp),
+          volume: Number((q as Record<string, unknown>).volume ?? 0),
+        })),
+      };
+      res.write(`event: tick\ndata: ${JSON.stringify(initPayload)}\n\n`);
+    } else {
+      void pumpLiveTickers();
+    }
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(heartbeat);
+      }
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      sseClients.delete(res);
+    });
   });
 
   app.post('/api/market/refresh-research', requireAuth, async (req: AuthenticatedRequest, res) => {

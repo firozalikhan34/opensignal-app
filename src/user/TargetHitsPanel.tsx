@@ -11,21 +11,31 @@ import {
   XCircle,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
-import type { SignalOutcomeItem, SignalTrackRecord } from '../types';
+import type { MarketQuote, SignalOutcomeItem, SignalTrackRecord } from '../types';
 
 interface TargetHitsPanelProps {
   trackRecord?: SignalTrackRecord;
+  quotes?: MarketQuote[];
   onCreateAlert: (symbol: string) => void;
 }
 
 export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
   trackRecord,
+  quotes = [],
   onCreateAlert,
 }) => {
   const [outcomeMode, setOutcomeMode] = useState<'TARGET_ONLY' | 'ALL'>('TARGET_ONLY');
   const [sourceFilter, setSourceFilter] = useState<'ALL' | 'LIVE' | 'VERIFIED_5D'>('ALL');
   const [directionFilter, setDirectionFilter] = useState<'ALL' | 'BUY' | 'SELL'>('ALL');
   const [query, setQuery] = useState('');
+
+  const quoteBySymbol = useMemo(() => {
+    const map = new Map<string, MarketQuote>();
+    for (const q of quotes) {
+      map.set(q.symbol, q);
+    }
+    return map;
+  }, [quotes]);
 
   const combinedRows = useMemo(() => {
     const liveRows: SignalOutcomeItem[] = (trackRecord?.history || []).map((r) => ({
@@ -133,6 +143,8 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
           ? 'Stop Loss Hit'
           : 'Open';
 
+      const liveQuote = quoteBySymbol.get(row.symbol);
+
       return {
         'Signal ID': row.id,
         'Date (IST)': row.dateIST,
@@ -145,6 +157,8 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
         Conviction: row.conviction || '-',
         Score: typeof row.score === 'number' ? Number(row.score.toFixed(2)) : '',
         'Entry Price (INR)': Number(row.entryPrice.toFixed(2)),
+        'Current Price (INR)': liveQuote ? Number(liveQuote.ltp.toFixed(2)) : '',
+        'Day Change (%)': liveQuote ? Number(liveQuote.changePct.toFixed(2)) : '',
         'Target 1 (INR)': Number(row.targetPrice1.toFixed(2)),
         'Target 2 (INR)': typeof row.targetPrice2 === 'number' ? Number(row.targetPrice2.toFixed(2)) : '',
         'Stop Loss (INR)': Number(row.stopLoss.toFixed(2)),
@@ -381,22 +395,24 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
-                  <th className="py-3 pr-4 font-medium whitespace-nowrap">Date & Hit Time (IST)</th>
-                  <th className="py-3 pr-4 font-medium whitespace-nowrap">Stock & Sector</th>
-                  <th className="py-3 pr-4 font-medium whitespace-nowrap">Side</th>
-                  <th className="py-3 pr-4 font-medium text-right whitespace-nowrap">Entry</th>
-                  <th className="py-3 pr-4 font-medium text-right whitespace-nowrap">T1 / T2</th>
-                  <th className="py-3 pr-4 font-medium text-right whitespace-nowrap">Stop Loss</th>
-                  <th className="py-3 pr-4 font-medium whitespace-nowrap">Hit Price & Level</th>
-                  <th className="py-3 pr-4 font-medium text-right whitespace-nowrap">Move %</th>
-                  <th className="py-3 pr-4 font-medium text-right whitespace-nowrap">Return (R)</th>
-                  <th className="py-3 pr-4 font-medium whitespace-nowrap">Source</th>
+                  <th className="py-3 pr-3 font-medium whitespace-nowrap">Date &amp; Hit Time (IST)</th>
+                  <th className="py-3 pr-3 font-medium whitespace-nowrap">Stock &amp; Sector</th>
+                  <th className="py-3 pr-3 font-medium whitespace-nowrap">Side</th>
+                  <th className="py-3 pr-3 font-medium text-right whitespace-nowrap">Entry</th>
+                  <th className="py-3 pr-3 font-medium text-right whitespace-nowrap">Current Price</th>
+                  <th className="py-3 pr-3 font-medium text-right whitespace-nowrap">T1 / T2</th>
+                  <th className="py-3 pr-3 font-medium text-right whitespace-nowrap">Stop Loss</th>
+                  <th className="py-3 pr-3 font-medium whitespace-nowrap">Hit Price &amp; Level</th>
+                  <th className="py-3 pr-3 font-medium text-right whitespace-nowrap">Move %</th>
+                  <th className="py-3 pr-3 font-medium text-right whitespace-nowrap">Return (R)</th>
+                  <th className="py-3 pr-3 font-medium whitespace-nowrap">Source</th>
                   <th className="py-3 font-medium text-right whitespace-nowrap">Alert</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono tabular-nums">
                 {filteredRows.map((row) => {
                   const isBuy = row.direction === 'BUY';
+                  const liveQuote = quoteBySymbol.get(row.symbol);
                   const computedGain =
                     typeof row.gainPct === 'number'
                       ? row.gainPct
@@ -420,7 +436,7 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
                       key={row.id}
                       className="text-slate-800 dark:text-slate-200 hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
                     >
-                      <td className="py-3 pr-4 whitespace-nowrap text-slate-600 dark:text-slate-400">
+                      <td className="py-3 pr-3 whitespace-nowrap text-slate-600 dark:text-slate-400">
                         <div className="font-semibold text-slate-800 dark:text-slate-200">
                           {row.hitTimeIST || row.dateIST}
                         </div>
@@ -429,16 +445,16 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
                         </div>
                       </td>
 
-                      <td className="py-3 pr-4 font-sans whitespace-nowrap">
+                      <td className="py-3 pr-3 font-sans whitespace-nowrap">
                         <div className="font-semibold text-slate-900 dark:text-slate-100">
                           {row.symbol}
                         </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[160px]">
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[150px]">
                           {row.sector || row.name || 'NSE Equity'}
                         </div>
                       </td>
 
-                      <td className="py-3 pr-4 whitespace-nowrap">
+                      <td className="py-3 pr-3 whitespace-nowrap">
                         <span
                           className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded border ${
                             isBuy
@@ -455,11 +471,33 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
                         </span>
                       </td>
 
-                      <td className="py-3 pr-4 text-right whitespace-nowrap">
+                      <td className="py-3 pr-3 text-right whitespace-nowrap">
                         ₹{row.entryPrice.toFixed(2)}
                       </td>
 
-                      <td className="py-3 pr-4 text-right whitespace-nowrap">
+                      <td className="py-3 pr-3 text-right whitespace-nowrap">
+                        {liveQuote ? (
+                          <div>
+                            <div className="font-semibold text-slate-900 dark:text-slate-100">
+                              ₹{liveQuote.ltp.toFixed(2)}
+                            </div>
+                            <div
+                              className={`text-[11px] ${
+                                liveQuote.changePct >= 0
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-red-600 dark:text-red-400'
+                              }`}
+                            >
+                              {liveQuote.changePct >= 0 ? '+' : ''}
+                              {liveQuote.changePct.toFixed(2)}%
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-slate-400 dark:text-slate-500">—</span>
+                        )}
+                      </td>
+
+                      <td className="py-3 pr-3 text-right whitespace-nowrap">
                         <div className="text-emerald-700 dark:text-emerald-400 font-semibold">
                           ₹{row.targetPrice1.toFixed(2)}
                         </div>
@@ -470,11 +508,11 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
                         )}
                       </td>
 
-                      <td className="py-3 pr-4 text-right whitespace-nowrap text-red-600 dark:text-red-400">
+                      <td className="py-3 pr-3 text-right whitespace-nowrap text-red-600 dark:text-red-400">
                         ₹{row.stopLoss.toFixed(2)}
                       </td>
 
-                      <td className="py-3 pr-4 whitespace-nowrap">
+                      <td className="py-3 pr-3 whitespace-nowrap">
                         {row.status === 'TARGET_HIT' ? (
                           <div>
                             <span className="inline-flex items-center gap-1 font-sans font-semibold text-emerald-700 dark:text-emerald-400">
@@ -508,7 +546,7 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
                       </td>
 
                       <td
-                        className={`py-3 pr-4 text-right whitespace-nowrap font-semibold ${
+                        className={`py-3 pr-3 text-right whitespace-nowrap font-semibold ${
                           computedGain === null
                             ? 'text-slate-400 dark:text-slate-500'
                             : computedGain >= 0
@@ -522,7 +560,7 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
                       </td>
 
                       <td
-                        className={`py-3 pr-4 text-right whitespace-nowrap font-semibold ${
+                        className={`py-3 pr-3 text-right whitespace-nowrap font-semibold ${
                           row.returnR === null
                             ? 'text-slate-400 dark:text-slate-500'
                             : row.returnR >= 0
@@ -535,7 +573,7 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
                           : '—'}
                       </td>
 
-                      <td className="py-3 pr-4 font-sans whitespace-nowrap">
+                      <td className="py-3 pr-3 font-sans whitespace-nowrap">
                         <span
                           className={`inline-block px-2 py-0.5 text-[11px] font-medium rounded border ${
                             row.source === 'VERIFIED_5D'

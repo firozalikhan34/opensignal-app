@@ -22,7 +22,7 @@ import {
 import { PriceChart } from '../components/PriceChart';
 import { RiskCalculator } from '../components/RiskCalculator';
 import { ThemeToggle } from '../components/ThemeToggle';
-import { apiRequest } from '../lib/api';
+import { apiRequest, getAuthToken } from '../lib/api';
 import { sendTradePushNotification } from '../lib/notifications';
 import { useTheme } from '../lib/theme';
 import type { AuthUser, DashboardPayload, UserAlert } from '../types';
@@ -152,6 +152,110 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     }, 5000);
     return () => clearInterval(timer);
   }, [handleIncomingTriggered]);
+
+  // Real-time 1-second SSE stream for Nifty 50, Sensex, Bank Nifty & live ticker strip
+  useEffect(() => {
+    const token = getAuthToken();
+    if (!token) return;
+
+    let cancelled = false;
+    let controller: AbortController | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connectStream = async () => {
+      if (cancelled) return;
+      controller = new AbortController();
+      try {
+        const res = await fetch('/api/market/stream', {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) {
+          throw new Error(`Stream HTTP ${res.status}`);
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!cancelled) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() || '';
+
+          for (const frame of frames) {
+            const dataLine = frame
+              .split('\n')
+              .find((line) => line.startsWith('data: '));
+            if (!dataLine) continue;
+            try {
+              const tick = JSON.parse(dataLine.slice(6)) as {
+                generatedAt: string;
+                dataSource: string;
+                indices: DashboardPayload['indices'];
+                quoteTicks: Array<{
+                  symbol: string;
+                  ltp: number;
+                  prevClose: number;
+                  change: number;
+                  changePct: number;
+                  high: number;
+                  low: number;
+                  volume: number;
+                }>;
+              };
+              const tickMap = new Map((tick.quoteTicks || []).map((q) => [q.symbol, q]));
+              setData((prev) => {
+                if (!prev) return prev;
+                return {
+                  ...prev,
+                  generatedAt: tick.generatedAt || prev.generatedAt,
+                  dataSource: tick.dataSource || prev.dataSource,
+                  indices: tick.indices?.length ? tick.indices : prev.indices,
+                  quotes: prev.quotes.map((q) => {
+                    const t = tickMap.get(q.symbol);
+                    return t
+                      ? {
+                          ...q,
+                          ltp: t.ltp,
+                          change: t.change,
+                          changePct: t.changePct,
+                          high: t.high,
+                          low: t.low,
+                          volume: t.volume > 0 ? t.volume : q.volume,
+                        }
+                      : q;
+                  }),
+                  intradaySignals: prev.intradaySignals.map((sig) => {
+                    const t = tickMap.get(sig.symbol);
+                    return t ? { ...sig, ltp: t.ltp } : sig;
+                  }),
+                };
+              });
+            } catch {
+              // Ignore malformed SSE chunk
+            }
+          }
+        }
+      } catch {
+        // Reconnect cleanly on transient drop unless unmounted
+      }
+      if (!cancelled) {
+        reconnectTimer = setTimeout(() => {
+          void connectStream();
+        }, 2000);
+      }
+    };
+
+    void connectStream();
+
+    return () => {
+      cancelled = true;
+      controller?.abort();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+    };
+  }, []);
 
   const handleRefreshResearch = async () => {
     setRefreshing(true);
@@ -1378,6 +1482,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
             {activeTab === 'targets' && (
               <TargetHitsPanel
                 trackRecord={data.signalTrackRecord}
+                quotes={data.quotes}
                 onCreateAlert={openAlertSetupFor}
               />
             )}

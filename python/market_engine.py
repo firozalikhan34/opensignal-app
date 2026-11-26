@@ -30,6 +30,8 @@ INDICES = [
         "label": "NIFTY 50",
         "exchange": "NSE",
         "yahooTicker": "^NSEI",
+        "upstoxKey": "NSE_INDEX|Nifty 50",
+        "upstoxResKey": "NSE_INDEX:Nifty 50",
         "basePrice": 25800.60,
     },
     {
@@ -37,6 +39,8 @@ INDICES = [
         "label": "SENSEX",
         "exchange": "BSE",
         "yahooTicker": "^BSESN",
+        "upstoxKey": "BSE_INDEX|SENSEX",
+        "upstoxResKey": "BSE_INDEX:SENSEX",
         "basePrice": 83919.71,
     },
     {
@@ -44,6 +48,8 @@ INDICES = [
         "label": "BANK NIFTY",
         "exchange": "NSE",
         "yahooTicker": "^NSEBANK",
+        "upstoxKey": "NSE_INDEX|Nifty Bank",
+        "upstoxResKey": "NSE_INDEX:Nifty Bank",
         "basePrice": 64635.20,
     },
 ]
@@ -293,13 +299,21 @@ def http_json(url, headers=None, method="GET", body=None, timeout=4.0):
 
 
 def fetch_upstox_quotes(upstox_cfg):
+    bundle = fetch_upstox_live_bundle(upstox_cfg, include_indices=False)
+    return bundle["quotes"] if bundle and bundle.get("quotes") else None
+
+
+def fetch_upstox_live_bundle(upstox_cfg, include_indices=True):
     token = (upstox_cfg or {}).get("accessToken", "").strip()
     if not (upstox_cfg or {}).get("enabled") or not token:
         return None
-    keys = ",".join(item["upstoxKey"] for item in WATCHLIST)
+    all_keys = [item["upstoxKey"] for item in WATCHLIST]
+    if include_indices:
+        all_keys.extend(idx["upstoxKey"] for idx in INDICES)
+    keys = ",".join(all_keys)
     url = f"https://api.upstox.com/v2/market-quote/quotes?instrument_key={urllib.parse.quote(keys)}"
     try:
-        res = http_json(url, headers={"Authorization": f"Bearer {token}"}, timeout=4.5)
+        res = http_json(url, headers={"Authorization": f"Bearer {token}"}, timeout=3.5)
         data = res.get("data") or {}
         quotes = {}
         for item in WATCHLIST:
@@ -308,7 +322,7 @@ def fetch_upstox_quotes(upstox_cfg):
             if q:
                 ohlc = q.get("ohlc") or {}
                 ltp = float(q.get("last_price") or ohlc.get("close") or item["basePrice"])
-                prev = float(ohlc.get("close") or ltp)
+                prev = float(ohlc.get("close") or (ltp - float(q.get("net_change") or 0)) or ltp)
                 quotes[item["symbol"]] = {
                     "ltp": round(ltp, 2),
                     "open": round(float(ohlc.get("open") or ltp), 2),
@@ -317,7 +331,31 @@ def fetch_upstox_quotes(upstox_cfg):
                     "prevClose": round(prev, 2),
                     "volume": int(q.get("volume") or 0),
                 }
-        return quotes if quotes else None
+
+        indices = {}
+        if include_indices:
+            for idx in INDICES:
+                q = data.get(idx["upstoxKey"]) or data.get(idx["upstoxResKey"])
+                if q:
+                    ohlc = q.get("ohlc") or {}
+                    ltp = float(q.get("last_price") or ohlc.get("close") or idx["basePrice"])
+                    prev = float(ohlc.get("close") or (ltp - float(q.get("net_change") or 0)) or ltp)
+                    change = round(ltp - prev, 2)
+                    change_pct = round((change / prev) * 100.0, 2) if prev > 0 else 0.0
+                    indices[idx["symbol"]] = {
+                        "symbol": idx["symbol"],
+                        "label": idx["label"],
+                        "exchange": idx["exchange"],
+                        "ltp": round(ltp, 2),
+                        "prevClose": round(prev, 2),
+                        "change": change,
+                        "changePct": change_pct,
+                        "high": round(float(ohlc.get("high") or ltp), 2),
+                        "low": round(float(ohlc.get("low") or ltp), 2),
+                    }
+        if not quotes and not indices:
+            return None
+        return {"quotes": quotes, "indices": indices}
     except Exception:
         return None
 
@@ -1830,6 +1868,151 @@ def handle_test_broker(payload):
     return {"ok": False, "message": "Unsupported broker provider."}
 
 
+def fetch_yahoo_quick_quote(ticker):
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        url = (
+            f"https://{host}/v8/finance/chart/"
+            f"{urllib.parse.quote(ticker)}?range=1d&interval=1m"
+        )
+        try:
+            res = http_json(url, timeout=2.5)
+            result = ((res.get("chart") or {}).get("result") or [None])[0]
+            if not result:
+                continue
+            meta = result.get("meta") or {}
+            quote = ((result.get("indicators") or {}).get("quote") or [None])[0] or {}
+            closes = [float(c) for c in (quote.get("close") or []) if c is not None]
+            vols = [int(v or 0) for v in (quote.get("volume") or [])]
+            ltp = float(meta.get("regularMarketPrice") or (closes[-1] if closes else 0))
+            if ltp <= 0:
+                continue
+            prev = float(meta.get("previousClose") or meta.get("chartPreviousClose") or ltp)
+            high = float(meta.get("regularMarketDayHigh") or (max(closes) if closes else ltp))
+            low = float(meta.get("regularMarketDayLow") or (min(closes) if closes else ltp))
+            return {
+                "ltp": round(ltp, 2),
+                "prevClose": round(prev, 2),
+                "high": round(high, 2),
+                "low": round(low, 2),
+                "volume": int(meta.get("regularMarketVolume") or (vols[-1] if vols else 0)),
+                "sparkline": [round(c, 2) for c in closes[-20:]] if closes else [],
+            }
+        except Exception:
+            continue
+    return None
+
+
+def handle_live_tickers(payload):
+    brokers = payload.get("brokers") or {}
+    data_source = None
+    live_indices = {}
+    quote_ticks = []
+
+    up_bundle = fetch_upstox_live_bundle(brokers.get("upstox"), include_indices=True)
+    if up_bundle:
+        data_source = "Upstox Live API"
+        live_indices = up_bundle.get("indices") or {}
+        for sym, q in (up_bundle.get("quotes") or {}).items():
+            prev = q["prevClose"]
+            chg = round(q["ltp"] - prev, 2)
+            chg_pct = round((chg / prev) * 100.0, 2) if prev > 0 else 0.0
+            quote_ticks.append({
+                "symbol": sym,
+                "ltp": q["ltp"],
+                "prevClose": prev,
+                "change": chg,
+                "changePct": chg_pct,
+                "high": q["high"],
+                "low": q["low"],
+                "volume": q["volume"],
+            })
+    else:
+        angel_quotes = fetch_angelone_quotes(brokers.get("angelone"))
+        if angel_quotes:
+            data_source = "Angel One SmartAPI"
+            for sym, q in angel_quotes.items():
+                prev = q["prevClose"]
+                chg = round(q["ltp"] - prev, 2)
+                chg_pct = round((chg / prev) * 100.0, 2) if prev > 0 else 0.0
+                quote_ticks.append({
+                    "symbol": sym,
+                    "ltp": q["ltp"],
+                    "prevClose": prev,
+                    "change": chg,
+                    "changePct": chg_pct,
+                    "high": q["high"],
+                    "low": q["low"],
+                    "volume": q["volume"],
+                })
+
+    missing_indices = [idx for idx in INDICES if idx["symbol"] not in live_indices]
+    need_yahoo_quotes = len(quote_ticks) == 0
+    yahoo_targets = WATCHLIST[:6] if need_yahoo_quotes else []
+
+    if missing_indices or yahoo_targets:
+        def _fetch_idx(idx_item):
+            q = fetch_yahoo_quick_quote(idx_item["yahooTicker"])
+            if not q:
+                return None
+            ltp = q["ltp"]
+            prev = q["prevClose"]
+            chg = round(ltp - prev, 2)
+            chg_pct = round((chg / prev) * 100.0, 2) if prev > 0 else 0.0
+            return {
+                "symbol": idx_item["symbol"],
+                "label": idx_item["label"],
+                "exchange": idx_item["exchange"],
+                "ltp": ltp,
+                "prevClose": prev,
+                "change": chg,
+                "changePct": chg_pct,
+                "high": q["high"],
+                "low": q["low"],
+                "sparkline": q["sparkline"],
+            }
+
+        def _fetch_stk(item):
+            q = fetch_yahoo_quick_quote(f"{item['symbol']}.NS")
+            if not q:
+                return None
+            ltp = q["ltp"]
+            prev = q["prevClose"]
+            chg = round(ltp - prev, 2)
+            chg_pct = round((chg / prev) * 100.0, 2) if prev > 0 else 0.0
+            return {
+                "symbol": item["symbol"],
+                "ltp": ltp,
+                "prevClose": prev,
+                "change": chg,
+                "changePct": chg_pct,
+                "high": q["high"],
+                "low": q["low"],
+                "volume": q["volume"],
+            }
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            idx_results = list(pool.map(_fetch_idx, missing_indices)) if missing_indices else []
+            stk_results = list(pool.map(_fetch_stk, yahoo_targets)) if yahoo_targets else []
+
+        for r in idx_results:
+            if r:
+                live_indices[r["symbol"]] = r
+        for r in stk_results:
+            if r:
+                quote_ticks.append(r)
+        if not data_source and (live_indices or quote_ticks):
+            data_source = "NSE Public Feed"
+
+    ordered_indices = [live_indices[idx["symbol"]] for idx in INDICES if idx["symbol"] in live_indices]
+    return {
+        "ok": True,
+        "generatedAt": datetime.now(tz=IST).isoformat(),
+        "dataSource": data_source or "NSE Public Feed",
+        "indices": ordered_indices,
+        "quoteTicks": quote_ticks,
+    }
+
+
 def main():
     try:
         raw = sys.stdin.read()
@@ -1837,6 +2020,8 @@ def main():
         cmd = payload.get("command", "fetch_and_analyze")
         if cmd == "fetch_and_analyze":
             out = handle_fetch_and_analyze(payload)
+        elif cmd == "fetch_live_tickers":
+            out = handle_live_tickers(payload)
         elif cmd == "test_broker":
             out = handle_test_broker(payload)
         elif cmd == "angelone_login":
