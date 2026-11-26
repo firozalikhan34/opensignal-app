@@ -157,6 +157,42 @@ let cachedMarket: PythonAnalysisOutput | null = null;
 let cachedMarketAt = 0;
 let marketInFlight: Promise<PythonAnalysisOutput> | null = null;
 
+interface MscAnalysisOutput {
+  ok: boolean;
+  generatedAt: string;
+  dataSource: string;
+  vixRegime?: VixRegimeOutput;
+  benchmarks: Array<IndexQuoteOutput & { unit?: string }>;
+  quotes: Array<
+    Record<string, unknown> & {
+      symbol: string;
+      name: string;
+      ltp: number;
+      change: number;
+      changePct: number;
+      high: number;
+      low: number;
+      volume: number;
+      mscSegment?: string;
+    }
+  >;
+  signals: Array<
+    Record<string, unknown> & {
+      symbol: string;
+      name: string;
+      sector: string;
+      direction: 'BUY' | 'SELL';
+      ltp: number;
+      mscSegment?: string;
+    }
+  >;
+  error?: string;
+}
+
+let cachedMsc: MscAnalysisOutput | null = null;
+let cachedMscAt = 0;
+let mscInFlight: Promise<MscAnalysisOutput> | null = null;
+
 let cachedNews: MarketNewsItem[] = [];
 let cachedBrief: MorningBrief | null = null;
 let cachedBriefError: string | null = null;
@@ -364,6 +400,42 @@ async function getFreshMarketAnalysis(force = false, includeNews = false): Promi
   }
 }
 
+async function getFreshMscAnalysis(force = false): Promise<MscAnalysisOutput> {
+  const now = Date.now();
+  if (!force && cachedMsc && now - cachedMscAt < 15000) {
+    return cachedMsc;
+  }
+  if (mscInFlight && !force) {
+    return mscInFlight;
+  }
+
+  const exec = (async () => {
+    const store = readStore();
+    const result = await runPythonEngine<MscAnalysisOutput>({
+      command: 'fetch_msc_and_analyze',
+      brokers: store.brokers,
+    });
+    if (!result.ok) {
+      throw new Error(result.error || 'MSC analysis failed');
+    }
+    cachedMsc = result;
+    cachedMscAt = Date.now();
+    return result;
+  })();
+
+  if (!force) {
+    mscInFlight = exec;
+  }
+
+  try {
+    return await exec;
+  } finally {
+    if (!force) {
+      mscInFlight = null;
+    }
+  }
+}
+
 async function runBackgroundResearchPipeline(forceMarket = false, manualTrigger = false): Promise<void> {
   if (researchInFlight) {
     return researchInFlight;
@@ -451,13 +523,17 @@ async function evaluateUserAlerts(userId: string, quotes: PythonAnalysisOutput['
     return { alerts: [], newlyTriggered: [] as UserAlertRecord[] };
   }
 
+  const combinedQuotes = cachedMsc?.quotes?.length
+    ? [...quotes, ...cachedMsc.quotes]
+    : quotes;
+
   const evalRes = await runPythonEngine<{
     ok: boolean;
     alertEvaluations: PythonAnalysisOutput['alertEvaluations'];
   }>({
     command: 'evaluate_alerts',
     alerts: userAlerts,
-    quotes,
+    quotes: combinedQuotes,
   });
 
   const newlyTriggered: UserAlertRecord[] = [];
@@ -910,6 +986,104 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to refresh intraday opportunities',
+      });
+    }
+  });
+
+  // MSC (MCX Commodities, MSCI India & Mid-Small Cap) Dashboard Routes
+  app.get('/api/market/msc', requireAuth, async (_req, res) => {
+    try {
+      const msc = await getFreshMscAnalysis(false);
+      res.json({
+        generatedAt: msc.generatedAt,
+        dataSource: msc.dataSource,
+        vixRegime: msc.vixRegime,
+        benchmarks: msc.benchmarks || [],
+        quotes: msc.quotes || [],
+        signals: msc.signals || [],
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load MSC market data',
+      });
+    }
+  });
+
+  app.post('/api/market/msc/refresh', requireAuth, async (_req, res) => {
+    try {
+      const msc = await getFreshMscAnalysis(true);
+      res.json({
+        generatedAt: msc.generatedAt,
+        dataSource: msc.dataSource,
+        vixRegime: msc.vixRegime,
+        benchmarks: msc.benchmarks || [],
+        quotes: msc.quotes || [],
+        signals: msc.signals || [],
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to refresh MSC opportunities',
+      });
+    }
+  });
+
+  app.get('/api/market/msc/ticks', requireAuth, async (_req, res) => {
+    try {
+      const tickRes = await runPythonEngine<{
+        ok: boolean;
+        generatedAt: string;
+        dataSource: string;
+        benchmarks: Array<IndexQuoteOutput & { unit?: string }>;
+        quoteTicks: Array<{
+          symbol: string;
+          ltp: number;
+          prevClose: number;
+          change: number;
+          changePct: number;
+          high: number;
+          low: number;
+          volume: number;
+        }>;
+      }>({ command: 'fetch_msc_live_ticks' }, 6000);
+
+      if (tickRes.ok && cachedMsc) {
+        if (tickRes.benchmarks?.length) {
+          cachedMsc.benchmarks = mergeIndicesWithSparkline(
+            cachedMsc.benchmarks || [],
+            tickRes.benchmarks
+          );
+        }
+        const tickMap = new Map((tickRes.quoteTicks || []).map((t) => [t.symbol, t]));
+        for (const q of cachedMsc.quotes) {
+          const t = tickMap.get(q.symbol);
+          if (t) {
+            q.ltp = t.ltp;
+            q.change = t.change;
+            q.changePct = t.changePct;
+            q.high = t.high;
+            q.low = t.low;
+            if (t.volume > 0) q.volume = t.volume;
+          }
+        }
+        for (const sig of cachedMsc.signals) {
+          const t = tickMap.get(sig.symbol);
+          if (t) {
+            sig.ltp = t.ltp;
+          }
+        }
+        cachedMsc.generatedAt = tickRes.generatedAt;
+        if (tickRes.dataSource) cachedMsc.dataSource = tickRes.dataSource;
+      }
+
+      res.json({
+        generatedAt: tickRes.generatedAt,
+        dataSource: tickRes.dataSource,
+        benchmarks: cachedMsc?.benchmarks || tickRes.benchmarks || [],
+        quoteTicks: tickRes.quoteTicks || [],
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'MSC tick update failed',
       });
     }
   });

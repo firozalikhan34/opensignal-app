@@ -250,6 +250,29 @@ export interface SignalTrackRecord {
   };
 }
 
+export type MscSegment = 'MCX' | 'MSCI' | 'MID_SMALL';
+
+export interface MscBenchmark extends IndexQuote {
+  unit?: string;
+}
+
+export interface MscQuote extends MarketQuote {
+  mscSegment?: MscSegment;
+}
+
+export interface MscSignal extends IntradaySignal {
+  mscSegment?: MscSegment;
+}
+
+export interface MscDashboardPayload {
+  generatedAt: string;
+  dataSource: string;
+  vixRegime?: VixRegime;
+  benchmarks: MscBenchmark[];
+  quotes: MscQuote[];
+  signals: MscSignal[];
+}
+
 export interface DashboardPayload {
   generatedAt: string;
   dataSource: string;

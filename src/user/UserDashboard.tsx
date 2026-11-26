@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Clock,
   ExternalLink,
+  Layers,
   LineChart,
   Minus,
   RefreshCw,
@@ -25,10 +26,11 @@ import { ThemeToggle } from '../components/ThemeToggle';
 import { apiRequest, getAuthToken } from '../lib/api';
 import { sendTradePushNotification } from '../lib/notifications';
 import { useTheme } from '../lib/theme';
-import type { AuthUser, DashboardPayload, UserAlert } from '../types';
+import type { AuthUser, DashboardPayload, MscQuote, UserAlert } from '../types';
 import { AlertsPanel } from './AlertsPanel';
 import { LongTermPanel } from './LongTermPanel';
 import { MarketWatchPanel } from './MarketWatchPanel';
+import { MscPanel } from './MscPanel';
 import { TargetHitsPanel } from './TargetHitsPanel';
 
 interface UserDashboardProps {
@@ -38,7 +40,7 @@ interface UserDashboardProps {
   onUserUpdate: (user: AuthUser) => void;
 }
 
-type UserTab = 'intraday' | 'longterm' | 'targets' | 'alerts' | 'market';
+type UserTab = 'intraday' | 'msc' | 'longterm' | 'targets' | 'alerts' | 'market';
 
 export const UserDashboard: React.FC<UserDashboardProps> = ({
   user,
@@ -50,6 +52,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const isDark = theme === 'dark';
   const [activeTab, setActiveTab] = useState<UserTab>('intraday');
   const [data, setData] = useState<DashboardPayload | null>(null);
+  const [mscQuotes, setMscQuotes] = useState<MscQuote[]>([]);
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
   const [alertPreselect, setAlertPreselect] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -361,6 +364,17 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               }`}
             >
               Intraday
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('msc')}
+              className={`hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'msc'
+                  ? 'text-slate-900 dark:text-slate-100 underline underline-offset-4'
+                  : ''
+              }`}
+            >
+              MSC
             </button>
             <button
               type="button"
@@ -1471,6 +1485,13 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               </div>
             )}
 
+            {activeTab === 'msc' && (
+              <MscPanel
+                onCreateAlert={openAlertSetupFor}
+                onQuotesLoaded={setMscQuotes}
+              />
+            )}
+
             {activeTab === 'longterm' && (
               <LongTermPanel
                 picks={data.longTermPicks}
@@ -1490,7 +1511,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
             {activeTab === 'alerts' && (
               <AlertsPanel
                 alerts={data.alerts}
-                quotes={data.quotes}
+                quotes={[...data.quotes, ...mscQuotes]}
                 pushEnabled={user.pushEnabled}
                 preselectedSymbol={alertPreselect}
                 onAlertsChanged={(nextAlerts) =>
@@ -1514,7 +1535,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       {/* Mobile Bottom Navigation (keeps combined sticky height <= 15% of viewport) */}
       <nav
         aria-label="Mobile Navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-5"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-6"
       >
         <button
           type="button"
@@ -1527,6 +1548,18 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
         >
           <TrendingUp className="w-4 h-4" />
           <span>Intraday</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('msc')}
+          className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer ${
+            activeTab === 'msc'
+              ? 'text-blue-700 dark:text-blue-400'
+              : 'text-slate-500 dark:text-slate-400'
+          }`}
+        >
+          <Layers className="w-4 h-4" />
+          <span>MSC</span>
         </button>
         <button
           type="button"

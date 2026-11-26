@@ -281,6 +281,226 @@ WATCHLIST = [
     },
 ]
 
+MSC_BENCHMARKS = [
+    {
+        "symbol": "GOLD",
+        "label": "Gold (10g)",
+        "exchange": "MCX Parity · ₹/10g",
+        "yahooTicker": "GC=F",
+        "unit": "₹",
+        "inrFactor": 10.0 / 31.1034768,
+        "basePrice": 107000.00,
+    },
+    {
+        "symbol": "SILVER",
+        "label": "Silver (1kg)",
+        "exchange": "MCX Parity · ₹/kg",
+        "yahooTicker": "SI=F",
+        "unit": "₹",
+        "inrFactor": 1000.0 / 31.1034768,
+        "basePrice": 124500.00,
+    },
+    {
+        "symbol": "CRUDEOIL",
+        "label": "Crude Oil",
+        "exchange": "MCX Parity · ₹/bbl",
+        "yahooTicker": "CL=F",
+        "unit": "₹",
+        "inrFactor": 1.0,
+        "basePrice": 7710.00,
+    },
+    {
+        "symbol": "NATGAS",
+        "label": "Natural Gas",
+        "exchange": "MCX Parity · ₹/MMBtu",
+        "yahooTicker": "NG=F",
+        "unit": "₹",
+        "inrFactor": 1.0,
+        "basePrice": 335.50,
+    },
+]
+
+MSC_WATCHLIST = [
+    # MCX Exchange & Commodity-Linked NSE Stocks
+    {
+        "symbol": "MCX",
+        "name": "Multi Commodity Exchange of India",
+        "sector": "Commodity Exchange",
+        "mscSegment": "MCX",
+        "basePrice": 3835.00,
+    },
+    {
+        "symbol": "GOLDBEES",
+        "name": "Nippon India ETF Gold BeES",
+        "sector": "Precious Metals ETF",
+        "mscSegment": "MCX",
+        "basePrice": 100.83,
+    },
+    {
+        "symbol": "SILVERBEES",
+        "name": "Nippon India Silver ETF",
+        "sector": "Precious Metals ETF",
+        "mscSegment": "MCX",
+        "basePrice": 141.13,
+    },
+    {
+        "symbol": "VEDL",
+        "name": "Vedanta Ltd",
+        "sector": "Metals & Mining",
+        "mscSegment": "MCX",
+        "basePrice": 238.00,
+    },
+    {
+        "symbol": "HINDZINC",
+        "name": "Hindustan Zinc Ltd",
+        "sector": "Metals & Zinc",
+        "mscSegment": "MCX",
+        "basePrice": 526.60,
+    },
+    {
+        "symbol": "NATIONALUM",
+        "name": "National Aluminium Co Ltd",
+        "sector": "Metals & Aluminium",
+        "mscSegment": "MCX",
+        "basePrice": 294.95,
+    },
+    {
+        "symbol": "ONGC",
+        "name": "Oil & Natural Gas Corp Ltd",
+        "sector": "Oil & Exploration",
+        "mscSegment": "MCX",
+        "basePrice": 222.88,
+    },
+    {
+        "symbol": "OIL",
+        "name": "Oil India Ltd",
+        "sector": "Oil & Exploration",
+        "mscSegment": "MCX",
+        "basePrice": 427.10,
+    },
+    {
+        "symbol": "NMDC",
+        "name": "NMDC Ltd",
+        "sector": "Mining & Minerals",
+        "mscSegment": "MCX",
+        "basePrice": 67.24,
+    },
+    {
+        "symbol": "COALINDIA",
+        "name": "Coal India Ltd",
+        "sector": "Coal & Energy",
+        "mscSegment": "MCX",
+        "basePrice": 388.90,
+    },
+    {
+        "symbol": "GAIL",
+        "name": "GAIL (India) Ltd",
+        "sector": "Natural Gas",
+        "mscSegment": "MCX",
+        "basePrice": 188.00,
+    },
+    # MSCI India High-Momentum & Growth Leaders
+    {
+        "symbol": "TRENT",
+        "name": "Trent Ltd",
+        "sector": "Retail · MSCI India",
+        "mscSegment": "MSCI",
+        "basePrice": 3262.60,
+    },
+    {
+        "symbol": "DIXON",
+        "name": "Dixon Technologies (India) Ltd",
+        "sector": "Electronics · MSCI India",
+        "mscSegment": "MSCI",
+        "basePrice": 12718.00,
+    },
+    {
+        "symbol": "BEL",
+        "name": "Bharat Electronics Ltd",
+        "sector": "Defence · MSCI India",
+        "mscSegment": "MSCI",
+        "basePrice": 404.50,
+    },
+    {
+        "symbol": "HAL",
+        "name": "Hindustan Aeronautics Ltd",
+        "sector": "Aerospace · MSCI India",
+        "mscSegment": "MSCI",
+        "basePrice": 4909.60,
+    },
+    {
+        "symbol": "PERSISTENT",
+        "name": "Persistent Systems Ltd",
+        "sector": "IT Services · MSCI India",
+        "mscSegment": "MSCI",
+        "basePrice": 6200.00,
+    },
+    {
+        "symbol": "COFORGE",
+        "name": "Coforge Ltd",
+        "sector": "IT Services · MSCI India",
+        "mscSegment": "MSCI",
+        "basePrice": 2000.00,
+    },
+    {
+        "symbol": "POLYCAB",
+        "name": "Polycab India Ltd",
+        "sector": "Electricals · MSCI India",
+        "mscSegment": "MSCI",
+        "basePrice": 7350.00,
+    },
+    {
+        "symbol": "INDHOTEL",
+        "name": "The Indian Hotels Co Ltd",
+        "sector": "Hospitality · MSCI India",
+        "mscSegment": "MSCI",
+        "basePrice": 886.70,
+    },
+    # Mid & Small Cap High-Beta Movers
+    {
+        "symbol": "BSE",
+        "name": "BSE Ltd",
+        "sector": "Capital Markets",
+        "mscSegment": "MID_SMALL",
+        "basePrice": 3990.40,
+    },
+    {
+        "symbol": "CDSL",
+        "name": "Central Depository Services Ltd",
+        "sector": "Capital Markets",
+        "mscSegment": "MID_SMALL",
+        "basePrice": 1441.00,
+    },
+    {
+        "symbol": "SUZLON",
+        "name": "Suzlon Energy Ltd",
+        "sector": "Renewable Energy",
+        "mscSegment": "MID_SMALL",
+        "basePrice": 36.29,
+    },
+    {
+        "symbol": "IRCTC",
+        "name": "Indian Railway Catering & Tourism",
+        "sector": "Travel & Railways",
+        "mscSegment": "MID_SMALL",
+        "basePrice": 454.00,
+    },
+    {
+        "symbol": "LAURUSLABS",
+        "name": "Laurus Labs Ltd",
+        "sector": "Specialty Pharma",
+        "mscSegment": "MID_SMALL",
+        "basePrice": 2505.00,
+    },
+    {
+        "symbol": "CGPOWER",
+        "name": "CG Power & Industrial Solutions",
+        "sector": "Capital Goods",
+        "mscSegment": "MID_SMALL",
+        "basePrice": 782.00,
+    },
+]
+
 
 def http_json(url, headers=None, method="GET", body=None, timeout=4.0):
     req_headers = {
@@ -844,6 +1064,8 @@ def compute_strike_step(ltp):
 
 
 def fetch_upstox_option_chain(upstox_cfg, instrument_key):
+    if not instrument_key:
+        return None
     token = (upstox_cfg or {}).get("accessToken", "").strip()
     if not (upstox_cfg or {}).get("enabled") or not token:
         return None
@@ -1181,7 +1403,7 @@ def build_direction_setup(
         if len(clean_reasons) < 2:
             clean_reasons.append(f"Supply resistance watch near Bollinger Upper ₹{bb_upper:.1f} (RSI {rsi14})")
 
-    return {
+    setup_out = {
         "symbol": item["symbol"],
         "name": item["name"],
         "sector": item["sector"],
@@ -1218,6 +1440,9 @@ def build_direction_setup(
         "technicalReasons": clean_reasons[:4],
         "chartBars": chart_bars,
     }
+    if item.get("mscSegment"):
+        setup_out["mscSegment"] = item["mscSegment"]
+    return setup_out
 
 
 def analyze_stock(item, intraday_data, hourly_data, daily_data, vix_regime, broker_quote=None, upstox_cfg=None):
@@ -1336,7 +1561,7 @@ def analyze_stock(item, intraday_data, hourly_data, daily_data, vix_regime, brok
     primary_direction = "BUY" if bull_score >= bear_score else "SELL"
 
     # Option Chain / Strike Wall Confirmation
-    live_chain = fetch_upstox_option_chain(upstox_cfg, item["upstoxKey"])
+    live_chain = fetch_upstox_option_chain(upstox_cfg, item.get("upstoxKey"))
     opt_chain = compute_option_structure(ltp, vwap, r1, s1, rsi14, vol_surge, live_chain)
 
     # Walk-Forward Backtest Calibration + Historical Verified Trades
@@ -1388,37 +1613,42 @@ def analyze_stock(item, intraday_data, hourly_data, daily_data, vix_regime, brok
     if 42 <= d_rsi <= 62:
         lt_score += 2.0
 
+    quote_obj = {
+        "symbol": item["symbol"],
+        "name": item["name"],
+        "sector": item["sector"],
+        "ltp": ltp,
+        "open": candles[-1]["open"],
+        "high": round(day_high, 2),
+        "low": round(day_low, 2),
+        "prevClose": prev_close,
+        "change": change,
+        "changePct": change_pct,
+        "volume": candles[-1]["volume"],
+        "vwap": vwap,
+        "rsi14": rsi14,
+        "macdHist": macd_hist,
+        "macdLine": macd_val,
+        "macdSignal": macd_sig,
+        "ema9": round(ema9[-1], 2),
+        "ema21": round(ema21[-1], 2),
+        "ema50": round(ema50[-1], 2),
+        "volSurge": vol_surge,
+    }
+    if item.get("mscSegment"):
+        quote_obj["mscSegment"] = item["mscSegment"]
+
     return {
         "symbol": item["symbol"],
         "name": item["name"],
         "sector": item["sector"],
+        "mscSegment": item.get("mscSegment"),
         "primaryDirection": primary_direction,
         "buySetup": buy_setup,
         "sellSetup": sell_setup,
         "candles": candles,
         "verifiedTrades": verified_trades,
-        "quote": {
-            "symbol": item["symbol"],
-            "name": item["name"],
-            "sector": item["sector"],
-            "ltp": ltp,
-            "open": candles[-1]["open"],
-            "high": round(day_high, 2),
-            "low": round(day_low, 2),
-            "prevClose": prev_close,
-            "change": change,
-            "changePct": change_pct,
-            "volume": candles[-1]["volume"],
-            "vwap": vwap,
-            "rsi14": rsi14,
-            "macdHist": macd_hist,
-            "macdLine": macd_val,
-            "macdSignal": macd_sig,
-            "ema9": round(ema9[-1], 2),
-            "ema21": round(ema21[-1], 2),
-            "ema50": round(ema50[-1], 2),
-            "volSurge": vol_surge,
-        },
+        "quote": quote_obj,
         "intraday": buy_setup if primary_direction == "BUY" else sell_setup,
         "longTerm": {
             "symbol": item["symbol"],
@@ -2013,6 +2243,250 @@ def handle_live_tickers(payload):
     }
 
 
+def fetch_usdinr_rate():
+    q = fetch_yahoo_quick_quote("INR=X")
+    if q and q.get("ltp", 0) > 40.0:
+        return float(q["ltp"])
+    return 92.45
+
+
+def handle_fetch_msc(payload):
+    brokers = payload.get("brokers") or {}
+    vix_regime = fetch_india_vix()
+
+    def process_msc_item(item):
+        sym = item["symbol"]
+        intraday_data = None
+        daily_data = None
+        try:
+            intraday_data = fetch_yahoo_candles(sym, interval="15m", range_str="5d")
+            daily_data = fetch_yahoo_candles(sym, interval="1d", range_str="3mo")
+            hit = bool(intraday_data and daily_data)
+        except Exception:
+            intraday_data = None
+            daily_data = None
+            hit = False
+
+        if not intraday_data:
+            intraday_data = generate_deterministic_candles(item, count=48, mode="intraday")
+        hourly_data = aggregate_hourly_candles(intraday_data["candles"])
+        if not daily_data:
+            daily_data = generate_deterministic_candles(item, count=60, mode="daily")
+
+        return analyze_stock(
+            item,
+            intraday_data,
+            hourly_data,
+            daily_data,
+            vix_regime,
+            None,
+            brokers.get("upstox"),
+        ), hit
+
+    def fetch_raw_benchmark(b_item):
+        try:
+            data = fetch_yahoo_candles(
+                b_item["symbol"],
+                interval="5m",
+                range_str="1d",
+                raw_ticker=b_item["yahooTicker"],
+            )
+            if data:
+                return b_item, data
+        except Exception:
+            pass
+        return b_item, None
+
+    with ThreadPoolExecutor(max_workers=28) as pool:
+        fx_fut = pool.submit(fetch_usdinr_rate)
+        stk_fut = pool.map(process_msc_item, MSC_WATCHLIST)
+        bm_fut = pool.map(fetch_raw_benchmark, MSC_BENCHMARKS)
+        usdinr = fx_fut.result()
+        results = list(stk_fut)
+        raw_benchmarks = list(bm_fut)
+
+    benchmarks = []
+    for b_item, raw in raw_benchmarks:
+        if raw:
+            mult = usdinr * float(b_item.get("inrFactor", 1.0))
+            ltp = round(raw["ltp"] * mult, 2)
+            prev = round(raw["prevClose"] * mult, 2)
+            chg = round(ltp - prev, 2)
+            chg_pct = round((chg / prev) * 100.0, 2) if prev > 0 else 0.0
+            benchmarks.append({
+                "symbol": b_item["symbol"],
+                "label": b_item["label"],
+                "exchange": b_item["exchange"],
+                "unit": "₹",
+                "ltp": ltp,
+                "prevClose": prev,
+                "change": chg,
+                "changePct": chg_pct,
+                "high": round(raw["dayHigh"] * mult, 2),
+                "low": round(raw["dayLow"] * mult, 2),
+                "sparkline": [round(c["close"] * mult, 2) for c in raw["candles"][-20:]],
+            })
+        else:
+            det = generate_deterministic_candles(
+                {"symbol": b_item["symbol"], "basePrice": b_item["basePrice"]},
+                count=24,
+                mode="intraday",
+            )
+            candles = det["candles"]
+            ltp = det["ltp"]
+            prev = det["prevClose"]
+            chg = round(ltp - prev, 2)
+            chg_pct = round((chg / prev) * 100.0, 2) if prev > 0 else 0.0
+            benchmarks.append({
+                "symbol": b_item["symbol"],
+                "label": b_item["label"],
+                "exchange": b_item["exchange"],
+                "unit": "₹",
+                "ltp": ltp,
+                "prevClose": prev,
+                "change": chg,
+                "changePct": chg_pct,
+                "high": round(max(c["high"] for c in candles), 2),
+                "low": round(min(c["low"] for c in candles), 2),
+                "sparkline": [c["close"] for c in candles[-20:]],
+            })
+
+    analyzed = [r[0] for r in results]
+    yahoo_hits = sum(1 for r in results if r[1])
+    data_source = "NSE & MCX Live Feed" if yahoo_hits >= 4 else "Cached Market Baseline"
+
+    # Relative strength vs median change across the MSC basket
+    median_chg = statistics.median([a["quote"]["changePct"] for a in analyzed]) if analyzed else 0.0
+    for a in analyzed:
+        rs = round(a["quote"]["changePct"] - median_chg, 2)
+        status = "LEADING" if rs > 0.25 else "LAGGING" if rs < -0.25 else "INLINE"
+        for key in ("buySetup", "sellSetup"):
+            a[key]["sectorRelativeStrength"] = rs
+            a[key]["sectorStatus"] = status
+
+    # Ensure at least 10 BUY and 10 SELL non-overlapping setups across the 25 MSC stocks,
+    # while including all 25 stocks so every Live Price row links cleanly to a workbench setup.
+    chosen_by_sym = {}
+    primary_buys = sorted(
+        [a for a in analyzed if a["primaryDirection"] == "BUY"],
+        key=lambda x: x["buySetup"]["score"],
+        reverse=True,
+    )
+    primary_sells = sorted(
+        [a for a in analyzed if a["primaryDirection"] == "SELL"],
+        key=lambda x: x["sellSetup"]["score"],
+        reverse=True,
+    )
+
+    buy_syms = set()
+    sell_syms = set()
+    for a in primary_buys[:10]:
+        chosen_by_sym[a["symbol"]] = a["buySetup"]
+        buy_syms.add(a["symbol"])
+    for a in primary_sells[:10]:
+        chosen_by_sym[a["symbol"]] = a["sellSetup"]
+        sell_syms.add(a["symbol"])
+
+    if len(buy_syms) < 10:
+        for a in sorted(analyzed, key=lambda x: x["buySetup"]["score"], reverse=True):
+            if len(buy_syms) >= 10:
+                break
+            if a["symbol"] not in chosen_by_sym:
+                chosen_by_sym[a["symbol"]] = a["buySetup"]
+                buy_syms.add(a["symbol"])
+
+    if len(sell_syms) < 10:
+        for a in sorted(analyzed, key=lambda x: x["sellSetup"]["score"], reverse=True):
+            if len(sell_syms) >= 10:
+                break
+            if a["symbol"] not in chosen_by_sym:
+                chosen_by_sym[a["symbol"]] = a["sellSetup"]
+                sell_syms.add(a["symbol"])
+
+    for a in analyzed:
+        if a["symbol"] not in chosen_by_sym:
+            chosen_by_sym[a["symbol"]] = a["intraday"]
+
+    all_signals = sorted(chosen_by_sym.values(), key=lambda x: x["score"], reverse=True)
+    quotes = [a["quote"] for a in analyzed]
+
+    return {
+        "ok": True,
+        "generatedAt": datetime.now(tz=IST).isoformat(),
+        "dataSource": data_source,
+        "vixRegime": vix_regime,
+        "benchmarks": benchmarks,
+        "quotes": quotes,
+        "signals": all_signals,
+    }
+
+
+def handle_msc_live_ticks(payload):
+    def _fetch_bm(b_item):
+        q = fetch_yahoo_quick_quote(b_item["yahooTicker"])
+        return b_item, q
+
+    def _fetch_stk(item):
+        q = fetch_yahoo_quick_quote(f"{item['symbol']}.NS")
+        if not q:
+            return None
+        ltp = q["ltp"]
+        prev = q["prevClose"]
+        chg = round(ltp - prev, 2)
+        chg_pct = round((chg / prev) * 100.0, 2) if prev > 0 else 0.0
+        return {
+            "symbol": item["symbol"],
+            "ltp": ltp,
+            "prevClose": prev,
+            "change": chg,
+            "changePct": chg_pct,
+            "high": q["high"],
+            "low": q["low"],
+            "volume": q["volume"],
+        }
+
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        fx_fut = pool.submit(fetch_usdinr_rate)
+        bm_fut = pool.map(_fetch_bm, MSC_BENCHMARKS)
+        stk_fut = pool.map(_fetch_stk, MSC_WATCHLIST)
+        usdinr = fx_fut.result()
+        bm_raw = list(bm_fut)
+        stk_res = list(stk_fut)
+
+    benchmarks = []
+    for b_item, q in bm_raw:
+        if not q:
+            continue
+        mult = usdinr * float(b_item.get("inrFactor", 1.0))
+        ltp = round(q["ltp"] * mult, 2)
+        prev = round(q["prevClose"] * mult, 2)
+        chg = round(ltp - prev, 2)
+        chg_pct = round((chg / prev) * 100.0, 2) if prev > 0 else 0.0
+        benchmarks.append({
+            "symbol": b_item["symbol"],
+            "label": b_item["label"],
+            "exchange": b_item["exchange"],
+            "unit": "₹",
+            "ltp": ltp,
+            "prevClose": prev,
+            "change": chg,
+            "changePct": chg_pct,
+            "high": round(q["high"] * mult, 2),
+            "low": round(q["low"] * mult, 2),
+            "sparkline": [round(val * mult, 2) for val in q["sparkline"]],
+        })
+
+    quote_ticks = [r for r in stk_res if r]
+
+    return {
+        "ok": True,
+        "generatedAt": datetime.now(tz=IST).isoformat(),
+        "dataSource": "NSE & MCX Live Feed" if (benchmarks or quote_ticks) else "Cached Market Baseline",
+        "benchmarks": benchmarks,
+        "quoteTicks": quote_ticks,
+    }
+
+
 def main():
     try:
         raw = sys.stdin.read()
@@ -2022,6 +2496,10 @@ def main():
             out = handle_fetch_and_analyze(payload)
         elif cmd == "fetch_live_tickers":
             out = handle_live_tickers(payload)
+        elif cmd == "fetch_msc_and_analyze":
+            out = handle_fetch_msc(payload)
+        elif cmd == "fetch_msc_live_ticks":
+            out = handle_msc_live_ticks(payload)
         elif cmd == "test_broker":
             out = handle_test_broker(payload)
         elif cmd == "angelone_login":
