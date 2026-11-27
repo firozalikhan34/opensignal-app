@@ -121,11 +121,31 @@ export interface SignalOutcomeRecord {
   source?: 'LIVE' | 'VERIFIED_5D';
 }
 
+export type SignalScope = 'intraday' | 'msc' | 'indices';
+
+export interface LockedSignalRecord {
+  id: string;
+  scope: SignalScope;
+  dateIST: string;
+  symbol: string;
+  direction: 'BUY' | 'SELL';
+  conviction: 'HIGH' | 'MODERATE';
+  score: number;
+  entryPrice: number;
+  targetPrice1: number;
+  targetPrice2: number;
+  stopLoss: number;
+  riskRewardRatio: string;
+  generatedAt: string;
+  signalTimeIST: string;
+}
+
 export interface StoreData {
   users: UserRecord[];
   brokers: BrokerConfigs;
   alerts: UserAlertRecord[];
   signalHistory: SignalOutcomeRecord[];
+  lockedSignals: LockedSignalRecord[];
   researchLog: Array<{
     id: string;
     timestamp: string;
@@ -237,6 +257,7 @@ function createInitialStore(): StoreData {
       },
     ],
     signalHistory: [],
+    lockedSignals: [],
     researchLog: [],
   };
 }
@@ -258,6 +279,9 @@ export function readStore(): StoreData {
   const parsed = JSON.parse(raw) as StoreData;
   if (!Array.isArray(parsed.signalHistory)) {
     parsed.signalHistory = [];
+  }
+  if (!Array.isArray(parsed.lockedSignals)) {
+    parsed.lockedSignals = [];
   }
   if (parsed.brokers?.angelone) {
     parsed.brokers.angelone.mpin = parsed.brokers.angelone.mpin || '';

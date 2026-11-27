@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  BarChart3,
   Bell,
   BellPlus,
   CheckCircle2,
@@ -26,8 +27,15 @@ import { ThemeToggle } from '../components/ThemeToggle';
 import { apiRequest, getAuthToken } from '../lib/api';
 import { sendTradePushNotification } from '../lib/notifications';
 import { useTheme } from '../lib/theme';
-import type { AuthUser, DashboardPayload, MscQuote, UserAlert } from '../types';
+import type {
+  AuthUser,
+  DashboardPayload,
+  IndexMarketQuote,
+  MscQuote,
+  UserAlert,
+} from '../types';
 import { AlertsPanel } from './AlertsPanel';
+import { IndicesPanel } from './IndicesPanel';
 import { LongTermPanel } from './LongTermPanel';
 import { MarketWatchPanel } from './MarketWatchPanel';
 import { MscPanel } from './MscPanel';
@@ -40,7 +48,7 @@ interface UserDashboardProps {
   onUserUpdate: (user: AuthUser) => void;
 }
 
-type UserTab = 'intraday' | 'msc' | 'longterm' | 'targets' | 'alerts' | 'market';
+type UserTab = 'intraday' | 'indices' | 'msc' | 'longterm' | 'targets' | 'alerts' | 'market';
 
 export const UserDashboard: React.FC<UserDashboardProps> = ({
   user,
@@ -53,6 +61,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const [activeTab, setActiveTab] = useState<UserTab>('intraday');
   const [data, setData] = useState<DashboardPayload | null>(null);
   const [mscQuotes, setMscQuotes] = useState<MscQuote[]>([]);
+  const [indexQuotes, setIndexQuotes] = useState<IndexMarketQuote[]>([]);
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
   const [alertPreselect, setAlertPreselect] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -353,7 +362,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
             SignalDesk
           </button>
 
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-400">
+          <nav className="hidden md:flex items-center gap-5 text-sm font-medium text-slate-600 dark:text-slate-400">
             <button
               type="button"
               onClick={() => setActiveTab('intraday')}
@@ -364,6 +373,17 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               }`}
             >
               Intraday
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('indices')}
+              className={`hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'indices'
+                  ? 'text-slate-900 dark:text-slate-100 underline underline-offset-4'
+                  : ''
+              }`}
+            >
+              Indices
             </button>
             <button
               type="button"
@@ -876,13 +896,21 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                                   {sig.backtest ? `${sig.backtest.winRatePct.toFixed(0)}%` : '—'} · PCR{' '}
                                   {sig.optionStructure ? sig.optionStructure.pcr.toFixed(2) : '—'}
                                 </span>
-                                {brief?.signalInsights?.[sig.symbol]?.eventRisk &&
-                                  brief.signalInsights[sig.symbol].eventRisk !== 'LOW' && (
-                                    <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-semibold">
-                                      <ShieldAlert className="w-3 h-3 shrink-0" />
-                                      {brief.signalInsights[sig.symbol].eventRisk?.replace('_', ' ')}
+                                <span className="inline-flex items-center gap-2">
+                                  {sig.signalTimeIST && (
+                                    <span className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                                      <Clock className="w-3 h-3 shrink-0" />
+                                      {sig.signalTimeIST}
                                     </span>
                                   )}
+                                  {brief?.signalInsights?.[sig.symbol]?.eventRisk &&
+                                    brief.signalInsights[sig.symbol].eventRisk !== 'LOW' && (
+                                      <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-semibold">
+                                        <ShieldAlert className="w-3 h-3 shrink-0" />
+                                        {brief.signalInsights[sig.symbol].eventRisk?.replace('_', ' ')}
+                                      </span>
+                                    )}
+                                </span>
                               </div>
                             </button>
                           );
@@ -918,6 +946,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                               {activeSignal.sector} · RSI(14) {activeSignal.rsi14} · VWAP ₹
                               {activeSignal.vwap.toFixed(2)} · Vol {activeSignal.volSurge}x ·{' '}
                               {activeSignal.conviction} Conviction
+                              {activeSignal.signalTimeIST ? ` · Generated ${activeSignal.signalTimeIST}` : ''}
                             </p>
                           </div>
 
@@ -1485,6 +1514,14 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               </div>
             )}
 
+            {activeTab === 'indices' && (
+              <IndicesPanel
+                liveIndices={data.indices}
+                onCreateAlert={openAlertSetupFor}
+                onQuotesLoaded={setIndexQuotes}
+              />
+            )}
+
             {activeTab === 'msc' && (
               <MscPanel
                 onCreateAlert={openAlertSetupFor}
@@ -1511,7 +1548,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
             {activeTab === 'alerts' && (
               <AlertsPanel
                 alerts={data.alerts}
-                quotes={[...data.quotes, ...mscQuotes]}
+                quotes={[...data.quotes, ...mscQuotes, ...indexQuotes]}
                 pushEnabled={user.pushEnabled}
                 preselectedSymbol={alertPreselect}
                 onAlertsChanged={(nextAlerts) =>
@@ -1535,7 +1572,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       {/* Mobile Bottom Navigation (keeps combined sticky height <= 15% of viewport) */}
       <nav
         aria-label="Mobile Navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-6"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-7"
       >
         <button
           type="button"
@@ -1548,6 +1585,18 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
         >
           <TrendingUp className="w-4 h-4" />
           <span>Intraday</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('indices')}
+          className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer ${
+            activeTab === 'indices'
+              ? 'text-blue-700 dark:text-blue-400'
+              : 'text-slate-500 dark:text-slate-400'
+          }`}
+        >
+          <BarChart3 className="w-4 h-4" />
+          <span>Indices</span>
         </button>
         <button
           type="button"
@@ -1571,7 +1620,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
           }`}
         >
           <ShieldCheck className="w-4 h-4" />
-          <span>Long-Term</span>
+          <span>Long</span>
         </button>
         <button
           type="button"

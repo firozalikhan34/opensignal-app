@@ -501,6 +501,111 @@ MSC_WATCHLIST = [
     },
 ]
 
+INDICES_WATCHLIST = [
+    # Core Benchmark Indices (Nifty 50, Sensex, Bank Nifty)
+    {
+        "symbol": "NIFTY50",
+        "name": "Nifty 50 Index",
+        "sector": "NSE · Benchmark",
+        "indexSegment": "CORE",
+        "yahooTicker": "^NSEI",
+        "upstoxKey": "NSE_INDEX|Nifty 50",
+        "basePrice": 25728.15,
+    },
+    {
+        "symbol": "SENSEX",
+        "name": "BSE Sensex 30 Index",
+        "sector": "BSE · Benchmark",
+        "indexSegment": "CORE",
+        "yahooTicker": "^BSESN",
+        "upstoxKey": "BSE_INDEX|SENSEX",
+        "basePrice": 83923.38,
+    },
+    {
+        "symbol": "BANKNIFTY",
+        "name": "Nifty Bank Index",
+        "sector": "NSE · Banking",
+        "indexSegment": "CORE",
+        "yahooTicker": "^NSEBANK",
+        "upstoxKey": "NSE_INDEX|Nifty Bank",
+        "basePrice": 63389.75,
+    },
+    # F&O & Broad Market Indices
+    {
+        "symbol": "FINNIFTY",
+        "name": "Nifty Financial Services",
+        "sector": "NSE · F&O Index",
+        "indexSegment": "FNO_BROAD",
+        "yahooTicker": "NIFTY_FIN_SERVICE.NS",
+        "basePrice": 28522.15,
+    },
+    {
+        "symbol": "MIDCPNIFTY",
+        "name": "Nifty Midcap Select",
+        "sector": "NSE · F&O Index",
+        "indexSegment": "FNO_BROAD",
+        "yahooTicker": "^NSEMDCP50",
+        "basePrice": 17986.10,
+    },
+    {
+        "symbol": "NIFTYMID100",
+        "name": "Nifty Midcap 100",
+        "sector": "NSE · Broad Market",
+        "indexSegment": "FNO_BROAD",
+        "yahooTicker": "^NSMIDCP",
+        "basePrice": 73037.30,
+    },
+    # Sectoral Indices
+    {
+        "symbol": "NIFTYIT",
+        "name": "Nifty IT Index",
+        "sector": "NSE · IT Services",
+        "indexSegment": "SECTORAL",
+        "yahooTicker": "^CNXIT",
+        "basePrice": 32822.85,
+    },
+    {
+        "symbol": "NIFTYAUTO",
+        "name": "Nifty Auto Index",
+        "sector": "NSE · Automotive",
+        "indexSegment": "SECTORAL",
+        "yahooTicker": "^CNXAUTO",
+        "basePrice": 28570.70,
+    },
+    {
+        "symbol": "NIFTYPHARMA",
+        "name": "Nifty Pharma Index",
+        "sector": "NSE · Healthcare",
+        "indexSegment": "SECTORAL",
+        "yahooTicker": "^CNXPHARMA",
+        "basePrice": 29096.45,
+    },
+    {
+        "symbol": "NIFTYMETAL",
+        "name": "Nifty Metal Index",
+        "sector": "NSE · Metals",
+        "indexSegment": "SECTORAL",
+        "yahooTicker": "^CNXMETAL",
+        "basePrice": 11886.90,
+    },
+    {
+        "symbol": "NIFTYPSUBANK",
+        "name": "Nifty PSU Bank Index",
+        "sector": "NSE · PSU Banking",
+        "indexSegment": "SECTORAL",
+        "yahooTicker": "^CNXPSUBANK",
+        "basePrice": 9571.10,
+    },
+    {
+        "symbol": "NIFTYENERGY",
+        "name": "Nifty Energy Index",
+        "sector": "NSE · Energy & Power",
+        "indexSegment": "SECTORAL",
+        "yahooTicker": "^CNXENERGY",
+        "basePrice": 36909.35,
+    },
+]
+
 
 def http_json(url, headers=None, method="GET", body=None, timeout=4.0):
     req_headers = {
@@ -1442,6 +1547,8 @@ def build_direction_setup(
     }
     if item.get("mscSegment"):
         setup_out["mscSegment"] = item["mscSegment"]
+    if item.get("indexSegment"):
+        setup_out["indexSegment"] = item["indexSegment"]
     return setup_out
 
 
@@ -1637,12 +1744,15 @@ def analyze_stock(item, intraday_data, hourly_data, daily_data, vix_regime, brok
     }
     if item.get("mscSegment"):
         quote_obj["mscSegment"] = item["mscSegment"]
+    if item.get("indexSegment"):
+        quote_obj["indexSegment"] = item["indexSegment"]
 
     return {
         "symbol": item["symbol"],
         "name": item["name"],
         "sector": item["sector"],
         "mscSegment": item.get("mscSegment"),
+        "indexSegment": item.get("indexSegment"),
         "primaryDirection": primary_direction,
         "buySetup": buy_setup,
         "sellSetup": sell_setup,
@@ -1927,7 +2037,27 @@ def handle_fetch_and_analyze(payload):
     quotes = [a["quote"] for a in analyzed]
     quotes_map = {q["symbol"]: q for q in quotes}
 
-    # Guarantee at least 10 BUY and at least 10 SELL distinct intraday opportunities
+    # Preserve any already-locked signals (symbol + direction) for today, then top up to 10 BUY + 10 SELL
+    analyzed_by_sym = {a["symbol"]: a for a in analyzed}
+    locked_inputs = payload.get("lockedSignals") or []
+    selected_buys = []
+    selected_sells = []
+    used_buy_syms = set()
+    used_sell_syms = set()
+
+    for item in locked_inputs:
+        sym = item.get("symbol")
+        direction = item.get("direction")
+        a = analyzed_by_sym.get(sym)
+        if not a or sym in used_buy_syms or sym in used_sell_syms:
+            continue
+        if direction == "BUY":
+            selected_buys.append(a["buySetup"])
+            used_buy_syms.add(sym)
+        elif direction == "SELL":
+            selected_sells.append(a["sellSetup"])
+            used_sell_syms.add(sym)
+
     primary_buys = sorted(
         [a for a in analyzed if a["primaryDirection"] == "BUY"],
         key=lambda x: x["buySetup"]["score"],
@@ -1939,10 +2069,19 @@ def handle_fetch_and_analyze(payload):
         reverse=True,
     )
 
-    selected_buys = [a["buySetup"] for a in primary_buys[:10]]
-    selected_sells = [a["sellSetup"] for a in primary_sells[:10]]
-    used_buy_syms = {s["symbol"] for s in selected_buys}
-    used_sell_syms = {s["symbol"] for s in selected_sells}
+    for a in primary_buys:
+        if len(selected_buys) >= 10:
+            break
+        if a["symbol"] not in used_buy_syms and a["symbol"] not in used_sell_syms:
+            selected_buys.append(a["buySetup"])
+            used_buy_syms.add(a["symbol"])
+
+    for a in primary_sells:
+        if len(selected_sells) >= 10:
+            break
+        if a["symbol"] not in used_sell_syms and a["symbol"] not in used_buy_syms:
+            selected_sells.append(a["sellSetup"])
+            used_sell_syms.add(a["symbol"])
 
     if len(selected_buys) < 10:
         pool_for_buy = [
@@ -2365,8 +2504,26 @@ def handle_fetch_msc(payload):
             a[key]["sectorStatus"] = status
 
     # Ensure at least 10 BUY and 10 SELL non-overlapping setups across the 25 MSC stocks,
-    # while including all 25 stocks so every Live Price row links cleanly to a workbench setup.
+    # while respecting previously locked directions for today.
+    locked_msc_map = {
+        item.get("symbol"): item.get("direction")
+        for item in (payload.get("lockedSignals") or [])
+        if item.get("symbol") in {a["symbol"] for a in analyzed}
+    }
     chosen_by_sym = {}
+    buy_syms = set()
+    sell_syms = set()
+
+    for a in analyzed:
+        sym = a["symbol"]
+        if sym in locked_msc_map:
+            if locked_msc_map[sym] == "BUY":
+                chosen_by_sym[sym] = a["buySetup"]
+                buy_syms.add(sym)
+            elif locked_msc_map[sym] == "SELL":
+                chosen_by_sym[sym] = a["sellSetup"]
+                sell_syms.add(sym)
+
     primary_buys = sorted(
         [a for a in analyzed if a["primaryDirection"] == "BUY"],
         key=lambda x: x["buySetup"]["score"],
@@ -2378,14 +2535,18 @@ def handle_fetch_msc(payload):
         reverse=True,
     )
 
-    buy_syms = set()
-    sell_syms = set()
-    for a in primary_buys[:10]:
-        chosen_by_sym[a["symbol"]] = a["buySetup"]
-        buy_syms.add(a["symbol"])
-    for a in primary_sells[:10]:
-        chosen_by_sym[a["symbol"]] = a["sellSetup"]
-        sell_syms.add(a["symbol"])
+    for a in primary_buys:
+        if len(buy_syms) >= 10:
+            break
+        if a["symbol"] not in chosen_by_sym:
+            chosen_by_sym[a["symbol"]] = a["buySetup"]
+            buy_syms.add(a["symbol"])
+    for a in primary_sells:
+        if len(sell_syms) >= 10:
+            break
+        if a["symbol"] not in chosen_by_sym:
+            chosen_by_sym[a["symbol"]] = a["sellSetup"]
+            sell_syms.add(a["symbol"])
 
     if len(buy_syms) < 10:
         for a in sorted(analyzed, key=lambda x: x["buySetup"]["score"], reverse=True):
@@ -2487,6 +2648,218 @@ def handle_msc_live_ticks(payload):
     }
 
 
+def handle_fetch_indices(payload):
+    brokers = payload.get("brokers") or {}
+    vix_regime = fetch_india_vix()
+    up_bundle = fetch_upstox_live_bundle(brokers.get("upstox"), include_indices=True)
+    up_indices = (up_bundle or {}).get("indices") or {}
+
+    def process_idx_item(item):
+        sym = item["symbol"]
+        raw_t = item.get("yahooTicker")
+        intraday_data = None
+        daily_data = None
+        try:
+            intraday_data = fetch_yahoo_candles(sym, interval="15m", range_str="5d", raw_ticker=raw_t)
+            daily_data = fetch_yahoo_candles(sym, interval="1d", range_str="3mo", raw_ticker=raw_t)
+            hit = bool(intraday_data and daily_data)
+        except Exception:
+            intraday_data = None
+            daily_data = None
+            hit = False
+
+        if not intraday_data:
+            intraday_data = generate_deterministic_candles(item, count=48, mode="intraday")
+        hourly_data = aggregate_hourly_candles(intraday_data["candles"])
+        if not daily_data:
+            daily_data = generate_deterministic_candles(item, count=60, mode="daily")
+
+        bq = None
+        up_q = up_indices.get(sym)
+        if up_q:
+            bq = {
+                "ltp": up_q["ltp"],
+                "prevClose": up_q["prevClose"],
+                "high": up_q["high"],
+                "low": up_q["low"],
+                "volume": 0,
+            }
+
+        return analyze_stock(
+            item,
+            intraday_data,
+            hourly_data,
+            daily_data,
+            vix_regime,
+            bq,
+            brokers.get("upstox"),
+        ), hit
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        idx_fut = pool.map(process_idx_item, INDICES_WATCHLIST)
+        bm_fut = pool.map(fetch_index_snapshot, INDICES)
+        results = list(idx_fut)
+        benchmarks = list(bm_fut)
+
+    # Merge Upstox live LTP onto top benchmark cards when active
+    if up_indices:
+        for bm in benchmarks:
+            up_q = up_indices.get(bm["symbol"])
+            if up_q:
+                bm["ltp"] = up_q["ltp"]
+                bm["prevClose"] = up_q["prevClose"]
+                bm["change"] = up_q["change"]
+                bm["changePct"] = up_q["changePct"]
+                bm["high"] = max(bm.get("high") or up_q["high"], up_q["high"])
+                bm["low"] = min(bm.get("low") or up_q["low"], up_q["low"])
+
+    analyzed = [r[0] for r in results]
+    yahoo_hits = sum(1 for r in results if r[1])
+    data_source = (
+        "Upstox Live API"
+        if up_indices
+        else "NSE / BSE Public Feed"
+        if yahoo_hits >= 3
+        else "Cached Market Baseline"
+    )
+
+    nifty_item = next((a for a in analyzed if a["symbol"] == "NIFTY50"), None)
+    nifty_chg = nifty_item["quote"]["changePct"] if nifty_item else 0.0
+    for a in analyzed:
+        rs = round(a["quote"]["changePct"] - nifty_chg, 2)
+        status = "LEADING" if rs > 0.15 else "LAGGING" if rs < -0.15 else "INLINE"
+        for key in ("buySetup", "sellSetup"):
+            a[key]["sectorRelativeStrength"] = rs
+            a[key]["sectorStatus"] = status
+
+    # Core indices (NIFTY 50, SENSEX, BANK NIFTY) appear first, respecting any locked directions for today
+    locked_idx_map = {
+        item.get("symbol"): item.get("direction")
+        for item in (payload.get("lockedSignals") or [])
+        if item.get("symbol")
+    }
+    picked_idx_signals = []
+    for a in analyzed:
+        ldir = locked_idx_map.get(a["symbol"])
+        if ldir == "BUY":
+            picked_idx_signals.append(a["buySetup"])
+        elif ldir == "SELL":
+            picked_idx_signals.append(a["sellSetup"])
+        else:
+            picked_idx_signals.append(a["intraday"])
+
+    all_signals = sorted(
+        picked_idx_signals,
+        key=lambda s: (0 if s.get("indexSegment") == "CORE" else 1, -s["score"]),
+    )
+    quotes = [a["quote"] for a in analyzed]
+
+    return {
+        "ok": True,
+        "generatedAt": datetime.now(tz=IST).isoformat(),
+        "dataSource": data_source,
+        "vixRegime": vix_regime,
+        "benchmarks": benchmarks,
+        "quotes": quotes,
+        "signals": all_signals,
+    }
+
+
+def handle_indices_live_ticks(payload):
+    brokers = payload.get("brokers") or {}
+    up_bundle = fetch_upstox_live_bundle(brokers.get("upstox"), include_indices=True)
+    up_indices = (up_bundle or {}).get("indices") or {}
+
+    def _fetch_one(item):
+        sym = item["symbol"]
+        if sym in up_indices:
+            u = up_indices[sym]
+            return {
+                "symbol": sym,
+                "label": item["name"],
+                "exchange": item["sector"].split(" · ")[0],
+                "ltp": u["ltp"],
+                "prevClose": u["prevClose"],
+                "change": u["change"],
+                "changePct": u["changePct"],
+                "high": u["high"],
+                "low": u["low"],
+                "volume": 0,
+                "sparkline": [],
+            }
+        q = fetch_yahoo_quick_quote(item["yahooTicker"])
+        if not q:
+            return None
+        ltp = q["ltp"]
+        prev = q["prevClose"]
+        chg = round(ltp - prev, 2)
+        chg_pct = round((chg / prev) * 100.0, 2) if prev > 0 else 0.0
+        return {
+            "symbol": sym,
+            "label": item["name"],
+            "exchange": item["sector"].split(" · ")[0],
+            "ltp": ltp,
+            "prevClose": prev,
+            "change": chg,
+            "changePct": chg_pct,
+            "high": q["high"],
+            "low": q["low"],
+            "volume": q["volume"],
+            "sparkline": q["sparkline"],
+        }
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        rows = [r for r in pool.map(_fetch_one, INDICES_WATCHLIST) if r]
+
+    core_map = {r["symbol"]: r for r in rows if r["symbol"] in ("NIFTY50", "SENSEX", "BANKNIFTY")}
+    benchmarks = []
+    for idx_meta in INDICES:
+        r = core_map.get(idx_meta["symbol"])
+        if r:
+            benchmarks.append({
+                "symbol": idx_meta["symbol"],
+                "label": idx_meta["label"],
+                "exchange": idx_meta["exchange"],
+                "ltp": r["ltp"],
+                "prevClose": r["prevClose"],
+                "change": r["change"],
+                "changePct": r["changePct"],
+                "high": r["high"],
+                "low": r["low"],
+                "sparkline": r["sparkline"],
+            })
+
+    quote_ticks = [
+        {
+            "symbol": r["symbol"],
+            "ltp": r["ltp"],
+            "prevClose": r["prevClose"],
+            "change": r["change"],
+            "changePct": r["changePct"],
+            "high": r["high"],
+            "low": r["low"],
+            "volume": r["volume"],
+        }
+        for r in rows
+    ]
+
+    data_source = (
+        "Upstox Live API"
+        if up_indices
+        else "NSE / BSE Public Feed"
+        if quote_ticks
+        else "Cached Market Baseline"
+    )
+
+    return {
+        "ok": True,
+        "generatedAt": datetime.now(tz=IST).isoformat(),
+        "dataSource": data_source,
+        "benchmarks": benchmarks,
+        "quoteTicks": quote_ticks,
+    }
+
+
 def main():
     try:
         raw = sys.stdin.read()
@@ -2500,6 +2873,10 @@ def main():
             out = handle_fetch_msc(payload)
         elif cmd == "fetch_msc_live_ticks":
             out = handle_msc_live_ticks(payload)
+        elif cmd == "fetch_indices_and_analyze":
+            out = handle_fetch_indices(payload)
+        elif cmd == "fetch_indices_live_ticks":
+            out = handle_indices_live_ticks(payload)
         elif cmd == "test_broker":
             out = handle_test_broker(payload)
         elif cmd == "angelone_login":

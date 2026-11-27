@@ -96,6 +96,8 @@ export interface IntradaySignal {
   backtest?: BacktestStats;
   sectorRelativeStrength?: number;
   sectorStatus?: 'LEADING' | 'LAGGING' | 'INLINE';
+  generatedAt?: string;
+  signalTimeIST?: string;
   technicalReasons: string[];
   chartBars: ChartBar[];
 }
@@ -271,6 +273,25 @@ export interface MscDashboardPayload {
   benchmarks: MscBenchmark[];
   quotes: MscQuote[];
   signals: MscSignal[];
+}
+
+export type IndexSegment = 'CORE' | 'FNO_BROAD' | 'SECTORAL';
+
+export interface IndexMarketQuote extends MarketQuote {
+  indexSegment?: IndexSegment;
+}
+
+export interface IndexSignal extends IntradaySignal {
+  indexSegment?: IndexSegment;
+}
+
+export interface IndicesDashboardPayload {
+  generatedAt: string;
+  dataSource: string;
+  vixRegime?: VixRegime;
+  benchmarks: IndexQuote[];
+  quotes: IndexMarketQuote[];
+  signals: IndexSignal[];
 }
 
 export interface DashboardPayload {

@@ -3,6 +3,7 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   BellPlus,
+  Clock,
   Minus,
   RefreshCw,
   Search,
@@ -53,9 +54,6 @@ export const MscPanel: React.FC<MscPanelProps> = ({
       const res = await apiRequest<MscDashboardPayload>('/api/market/msc');
       setData(res);
       setError(null);
-      if (res.quotes?.length && onQuotesLoaded) {
-        onQuotesLoaded(res.quotes);
-      }
       if (res.signals?.length) {
         setSelectedSymbol((prev) =>
           prev && res.signals.some((s) => s.symbol === prev)
@@ -68,11 +66,18 @@ export const MscPanel: React.FC<MscPanelProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [onQuotesLoaded]);
+  }, []);
 
   useEffect(() => {
     void loadMsc();
   }, [loadMsc]);
+
+  // Sync updated MSC quotes to parent after state commit (never inside setState updater)
+  useEffect(() => {
+    if (data?.quotes?.length && onQuotesLoaded) {
+      onQuotesLoaded(data.quotes);
+    }
+  }, [data?.quotes, onQuotesLoaded]);
 
   // Live 3-second tick updates for MSC commodity benchmarks and NSE MSC stocks
   useEffect(() => {
@@ -111,9 +116,6 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                 }
               : q;
           });
-          if (onQuotesLoaded && ticks.quoteTicks?.length) {
-            onQuotesLoaded(nextQuotes);
-          }
           return {
             ...prev,
             generatedAt: ticks.generatedAt || prev.generatedAt,
@@ -131,7 +133,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
       }
     }, 3000);
     return () => clearInterval(timer);
-  }, [onQuotesLoaded]);
+  }, []);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -142,9 +144,6 @@ export const MscPanel: React.FC<MscPanelProps> = ({
       });
       setData(res);
       setError(null);
-      if (res.quotes?.length && onQuotesLoaded) {
-        onQuotesLoaded(res.quotes);
-      }
       setNotice('MSC setups and live prices refreshed');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to refresh MSC opportunities');
@@ -642,13 +641,21 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                         </div>
                       </div>
 
-                      <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                         <span>
                           MTF {sig.mtf ? `${sig.mtf.alignedCount}/3` : '—'} · Win{' '}
                           {sig.backtest ? `${sig.backtest.winRatePct.toFixed(0)}%` : '—'} · RSI{' '}
                           {sig.rsi14.toFixed(1)}
                         </span>
-                        <span>R:R {sig.riskRewardRatio}</span>
+                        <span className="inline-flex items-center gap-2">
+                          {sig.signalTimeIST && (
+                            <span className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                              <Clock className="w-3 h-3 shrink-0" />
+                              {sig.signalTimeIST}
+                            </span>
+                          )}
+                          <span>R:R {sig.riskRewardRatio}</span>
+                        </span>
                       </div>
                     </button>
                   );
@@ -684,6 +691,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                       {activeSignal.sector} · RSI(14) {activeSignal.rsi14} · VWAP ₹
                       {activeSignal.vwap.toFixed(2)} · Vol {activeSignal.volSurge}x ·{' '}
                       {activeSignal.conviction} Conviction
+                      {activeSignal.signalTimeIST ? ` · Generated ${activeSignal.signalTimeIST}` : ''}
                     </p>
                   </div>
 
@@ -854,6 +862,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                   <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs font-semibold text-slate-600 dark:text-slate-400">
                     <th className="py-3 px-4">Symbol &amp; Category</th>
                     <th className="py-3 px-3">Call</th>
+                    <th className="py-3 px-3">Signal Time</th>
                     <th className="py-3 px-3 text-right">Live Price</th>
                     <th className="py-3 px-3 text-right">Day %</th>
                     <th className="py-3 px-3 text-right">Entry</th>
@@ -910,6 +919,9 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                             )}
                             {sig.direction}
                           </span>
+                        </td>
+                        <td className="py-3 px-3 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                          {sig.signalTimeIST || '—'}
                         </td>
                         <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
                           ₹{sig.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2 })}

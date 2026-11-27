@@ -19,7 +19,9 @@ import {
   readStore,
   verifyPassword,
   writeStore,
+  type LockedSignalRecord,
   type MorningBrief,
+  type SignalScope,
   type UserAlertRecord,
   type UserRecord,
 } from './server/storage.ts';
@@ -90,6 +92,8 @@ interface PythonAnalysisOutput {
     backtest?: { winRatePct: number };
     optionStructure?: { pcr: number };
     sectorStatus?: string;
+    generatedAt?: string;
+    signalTimeIST?: string;
   }>;
   longTermPicks: Array<Record<string, unknown> & {
     symbol: string;
@@ -184,6 +188,8 @@ interface MscAnalysisOutput {
       direction: 'BUY' | 'SELL';
       ltp: number;
       mscSegment?: string;
+      generatedAt?: string;
+      signalTimeIST?: string;
     }
   >;
   error?: string;
@@ -192,6 +198,44 @@ interface MscAnalysisOutput {
 let cachedMsc: MscAnalysisOutput | null = null;
 let cachedMscAt = 0;
 let mscInFlight: Promise<MscAnalysisOutput> | null = null;
+
+interface IndicesAnalysisOutput {
+  ok: boolean;
+  generatedAt: string;
+  dataSource: string;
+  vixRegime?: VixRegimeOutput;
+  benchmarks: IndexQuoteOutput[];
+  quotes: Array<
+    Record<string, unknown> & {
+      symbol: string;
+      name: string;
+      ltp: number;
+      change: number;
+      changePct: number;
+      high: number;
+      low: number;
+      volume: number;
+      indexSegment?: string;
+    }
+  >;
+  signals: Array<
+    Record<string, unknown> & {
+      symbol: string;
+      name: string;
+      sector: string;
+      direction: 'BUY' | 'SELL';
+      ltp: number;
+      indexSegment?: string;
+      generatedAt?: string;
+      signalTimeIST?: string;
+    }
+  >;
+  error?: string;
+}
+
+let cachedIndices: IndicesAnalysisOutput | null = null;
+let cachedIndicesAt = 0;
+let indicesInFlight: Promise<IndicesAnalysisOutput> | null = null;
 
 let cachedNews: MarketNewsItem[] = [];
 let cachedBrief: MorningBrief | null = null;
@@ -343,6 +387,177 @@ function ensureLiveTickerLoop(): void {
   }, 1000);
 }
 
+function getTodayIST(): string {
+  return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}
+
+function formatSignalTimeIST(isoOrDate?: string | Date | null): string {
+  const d = isoOrDate ? new Date(isoOrDate) : new Date();
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  })} IST`;
+}
+
+function getLockedSignalsForScope(scope: SignalScope): Array<{ symbol: string; direction: 'BUY' | 'SELL' }> {
+  const store = readStore();
+  const dateIST = getTodayIST();
+  const existing = store.lockedSignals.filter(
+    (item) => item.scope === scope && item.dateIST === dateIST
+  );
+  if (existing.length > 0) {
+    return existing.map((item) => ({ symbol: item.symbol, direction: item.direction }));
+  }
+
+  // If intraday lockedSignals aren't seeded yet today, seed from today's LIVE signalHistory
+  if (scope === 'intraday') {
+    const todayLive = store.signalHistory.filter(
+      (h) => h.dateIST === dateIST && (!h.source || h.source === 'LIVE')
+    );
+    if (todayLive.length > 0) {
+      return todayLive.map((h) => ({ symbol: h.symbol, direction: h.direction }));
+    }
+  }
+  return [];
+}
+
+function lockAndHydrateSignals<
+  T extends Record<string, unknown> & {
+    symbol: string;
+    direction: 'BUY' | 'SELL';
+    conviction?: 'HIGH' | 'MODERATE';
+    score?: number;
+    entryPrice?: number;
+    targetPrice1?: number;
+    targetPrice2?: number;
+    stopLoss?: number;
+    riskRewardRatio?: string;
+    generatedAt?: string;
+    signalTimeIST?: string;
+  }
+>(scope: SignalScope, signals: T[]): T[] {
+  const store = readStore();
+  const dateIST = getTodayIST();
+  let changed = false;
+
+  // Prune locked signals older than 7 days
+  const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA', {
+    timeZone: 'Asia/Kolkata',
+  });
+  const pruned = store.lockedSignals.filter((item) => item.dateIST >= cutoff);
+  if (pruned.length !== store.lockedSignals.length) {
+    store.lockedSignals = pruned;
+    changed = true;
+  }
+
+  const lockedMap = new Map<string, LockedSignalRecord>();
+  for (const item of store.lockedSignals) {
+    if (item.scope === scope && item.dateIST === dateIST) {
+      lockedMap.set(item.symbol, item);
+    }
+  }
+
+  // Seed intraday locks from today's signalHistory if none exist yet
+  if (scope === 'intraday' && lockedMap.size === 0) {
+    for (const h of store.signalHistory) {
+      if (h.dateIST === dateIST && (!h.source || h.source === 'LIVE') && !lockedMap.has(h.symbol)) {
+        const riskUnit = Math.max(Math.abs(h.entryPrice - h.stopLoss), 0.01);
+        const rewardAmt = Math.abs(h.targetPrice1 - h.entryPrice);
+        const rec: LockedSignalRecord = {
+          id: `lck_${crypto.randomBytes(4).toString('hex')}`,
+          scope: 'intraday',
+          dateIST,
+          symbol: h.symbol,
+          direction: h.direction,
+          conviction: h.conviction || 'MODERATE',
+          score: typeof h.score === 'number' ? h.score : 7.5,
+          entryPrice: h.entryPrice,
+          targetPrice1: h.targetPrice1,
+          targetPrice2:
+            h.targetPrice2 ??
+            Number(
+              (h.direction === 'BUY'
+                ? h.targetPrice1 + Math.abs(h.targetPrice1 - h.entryPrice) * 0.54
+                : h.targetPrice1 - Math.abs(h.entryPrice - h.targetPrice1) * 0.54
+              ).toFixed(2)
+            ),
+          stopLoss: h.stopLoss,
+          riskRewardRatio: `1 : ${(rewardAmt / riskUnit).toFixed(1)}`,
+          generatedAt: h.createdAt,
+          signalTimeIST: formatSignalTimeIST(h.createdAt),
+        };
+        store.lockedSignals.push(rec);
+        lockedMap.set(rec.symbol, rec);
+        changed = true;
+      }
+    }
+  }
+
+  const hydrated = signals.map((sig) => {
+    const locked = lockedMap.get(sig.symbol);
+    if (locked) {
+      return {
+        ...sig,
+        direction: locked.direction,
+        conviction: locked.conviction,
+        score: locked.score,
+        entryPrice: locked.entryPrice,
+        targetPrice1: locked.targetPrice1,
+        targetPrice2: locked.targetPrice2,
+        stopLoss: locked.stopLoss,
+        riskRewardRatio: locked.riskRewardRatio,
+        generatedAt: locked.generatedAt,
+        signalTimeIST: locked.signalTimeIST,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const signalTimeIST = formatSignalTimeIST(nowIso);
+    const entryPrice = Number(sig.entryPrice ?? 0);
+    const targetPrice1 = Number(sig.targetPrice1 ?? 0);
+    const targetPrice2 = Number(sig.targetPrice2 ?? targetPrice1);
+    const stopLoss = Number(sig.stopLoss ?? 0);
+    const rec: LockedSignalRecord = {
+      id: `lck_${crypto.randomBytes(4).toString('hex')}`,
+      scope,
+      dateIST,
+      symbol: sig.symbol,
+      direction: sig.direction,
+      conviction: sig.conviction || 'MODERATE',
+      score: typeof sig.score === 'number' ? sig.score : 7.0,
+      entryPrice,
+      targetPrice1,
+      targetPrice2,
+      stopLoss,
+      riskRewardRatio: String(sig.riskRewardRatio || '1 : 1.5'),
+      generatedAt: nowIso,
+      signalTimeIST,
+    };
+    store.lockedSignals.push(rec);
+    lockedMap.set(sig.symbol, rec);
+    changed = true;
+
+    return {
+      ...sig,
+      generatedAt: nowIso,
+      signalTimeIST,
+    };
+  });
+
+  if (changed) {
+    store.lockedSignals = store.lockedSignals.slice(-300);
+    writeStore(store);
+  }
+
+  return hydrated;
+}
+
 async function getFreshMarketAnalysis(force = false, includeNews = false): Promise<PythonAnalysisOutput> {
   const now = Date.now();
   if (!force && !includeNews && cachedMarket && now - cachedMarketAt < 15000) {
@@ -369,16 +584,19 @@ async function getFreshMarketAnalysis(force = false, includeNews = false): Promi
         hitPrice: h.hitPrice,
         createdAt: h.createdAt,
       }));
+    const lockedSignals = getLockedSignalsForScope('intraday');
     const result = await runPythonEngine<PythonAnalysisOutput>({
       command: 'fetch_and_analyze',
       brokers: store.brokers,
       alerts: [],
       openSignals,
+      lockedSignals,
       includeNews,
     });
     if (!result.ok) {
       throw new Error(result.error || 'Python analysis failed');
     }
+    result.intradaySignals = lockAndHydrateSignals('intraday', result.intradaySignals || []);
     if (result.marketNews && result.marketNews.length > 0) {
       cachedNews = result.marketNews;
     }
@@ -411,13 +629,16 @@ async function getFreshMscAnalysis(force = false): Promise<MscAnalysisOutput> {
 
   const exec = (async () => {
     const store = readStore();
+    const lockedSignals = getLockedSignalsForScope('msc');
     const result = await runPythonEngine<MscAnalysisOutput>({
       command: 'fetch_msc_and_analyze',
       brokers: store.brokers,
+      lockedSignals,
     });
     if (!result.ok) {
       throw new Error(result.error || 'MSC analysis failed');
     }
+    result.signals = lockAndHydrateSignals('msc', result.signals || []);
     cachedMsc = result;
     cachedMscAt = Date.now();
     return result;
@@ -432,6 +653,45 @@ async function getFreshMscAnalysis(force = false): Promise<MscAnalysisOutput> {
   } finally {
     if (!force) {
       mscInFlight = null;
+    }
+  }
+}
+
+async function getFreshIndicesAnalysis(force = false): Promise<IndicesAnalysisOutput> {
+  const now = Date.now();
+  if (!force && cachedIndices && now - cachedIndicesAt < 15000) {
+    return cachedIndices;
+  }
+  if (indicesInFlight && !force) {
+    return indicesInFlight;
+  }
+
+  const exec = (async () => {
+    const store = readStore();
+    const lockedSignals = getLockedSignalsForScope('indices');
+    const result = await runPythonEngine<IndicesAnalysisOutput>({
+      command: 'fetch_indices_and_analyze',
+      brokers: store.brokers,
+      lockedSignals,
+    });
+    if (!result.ok) {
+      throw new Error(result.error || 'Indices analysis failed');
+    }
+    result.signals = lockAndHydrateSignals('indices', result.signals || []);
+    cachedIndices = result;
+    cachedIndicesAt = Date.now();
+    return result;
+  })();
+
+  if (!force) {
+    indicesInFlight = exec;
+  }
+
+  try {
+    return await exec;
+  } finally {
+    if (!force) {
+      indicesInFlight = null;
     }
   }
 }
@@ -523,9 +783,11 @@ async function evaluateUserAlerts(userId: string, quotes: PythonAnalysisOutput['
     return { alerts: [], newlyTriggered: [] as UserAlertRecord[] };
   }
 
-  const combinedQuotes = cachedMsc?.quotes?.length
-    ? [...quotes, ...cachedMsc.quotes]
-    : quotes;
+  const combinedQuotes = [
+    ...quotes,
+    ...(cachedMsc?.quotes || []),
+    ...(cachedIndices?.quotes || []),
+  ];
 
   const evalRes = await runPythonEngine<{
     ok: boolean;
@@ -590,11 +852,11 @@ function syncSignalTrackRecord(market: PythonAnalysisOutput) {
       (h) => h.dateIST === dateIST && h.symbol === sig.symbol && h.direction === sig.direction
     );
     if (!exists) {
-      const nowIso = new Date().toISOString();
+      const createdIso = sig.generatedAt || new Date().toISOString();
       store.signalHistory.unshift({
         id: `sig_${crypto.randomBytes(4).toString('hex')}`,
         dateIST,
-        entryTimeIST: formatShortTimeIST(nowIso),
+        entryTimeIST: formatShortTimeIST(createdIso),
         hitTimeIST: null,
         symbol: sig.symbol,
         name: sig.name,
@@ -612,7 +874,7 @@ function syncSignalTrackRecord(market: PythonAnalysisOutput) {
         hitPrice: null,
         gainPct: null,
         returnR: null,
-        createdAt: nowIso,
+        createdAt: createdIso,
         resolvedAt: null,
         source: 'LIVE',
       });
@@ -1084,6 +1346,111 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'MSC tick update failed',
+      });
+    }
+  });
+
+  // Indices (NIFTY 50, SENSEX, BANK NIFTY + F&O / Sectoral Indices) Dashboard Routes
+  app.get('/api/market/indices', requireAuth, async (_req, res) => {
+    try {
+      const idx = await getFreshIndicesAnalysis(false);
+      res.json({
+        generatedAt: idx.generatedAt,
+        dataSource: idx.dataSource,
+        vixRegime: idx.vixRegime,
+        benchmarks: idx.benchmarks || [],
+        quotes: idx.quotes || [],
+        signals: idx.signals || [],
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load Indices market data',
+      });
+    }
+  });
+
+  app.post('/api/market/indices/refresh', requireAuth, async (_req, res) => {
+    try {
+      const idx = await getFreshIndicesAnalysis(true);
+      res.json({
+        generatedAt: idx.generatedAt,
+        dataSource: idx.dataSource,
+        vixRegime: idx.vixRegime,
+        benchmarks: idx.benchmarks || [],
+        quotes: idx.quotes || [],
+        signals: idx.signals || [],
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to refresh Indices opportunities',
+      });
+    }
+  });
+
+  app.get('/api/market/indices/ticks', requireAuth, async (_req, res) => {
+    try {
+      const store = readStore();
+      const tickRes = await runPythonEngine<{
+        ok: boolean;
+        generatedAt: string;
+        dataSource: string;
+        benchmarks: IndexQuoteOutput[];
+        quoteTicks: Array<{
+          symbol: string;
+          ltp: number;
+          prevClose: number;
+          change: number;
+          changePct: number;
+          high: number;
+          low: number;
+          volume: number;
+        }>;
+      }>(
+        {
+          command: 'fetch_indices_live_ticks',
+          brokers: store.brokers,
+        },
+        6000
+      );
+
+      if (tickRes.ok && cachedIndices) {
+        if (tickRes.benchmarks?.length) {
+          cachedIndices.benchmarks = mergeIndicesWithSparkline(
+            cachedIndices.benchmarks || [],
+            tickRes.benchmarks
+          );
+        }
+        const tickMap = new Map((tickRes.quoteTicks || []).map((t) => [t.symbol, t]));
+        for (const q of cachedIndices.quotes) {
+          const t = tickMap.get(q.symbol);
+          if (t) {
+            q.ltp = t.ltp;
+            q.change = t.change;
+            q.changePct = t.changePct;
+            q.high = t.high;
+            q.low = t.low;
+            if (t.volume > 0) q.volume = t.volume;
+          }
+        }
+        for (const sig of cachedIndices.signals) {
+          const t = tickMap.get(sig.symbol);
+          if (t) {
+            sig.ltp = t.ltp;
+          }
+        }
+        cachedIndices.generatedAt = tickRes.generatedAt;
+        if (tickRes.dataSource) cachedIndices.dataSource = tickRes.dataSource;
+      }
+
+      res.json({
+        generatedAt: tickRes.generatedAt,
+        dataSource: tickRes.dataSource,
+        benchmarks: cachedIndices?.benchmarks || tickRes.benchmarks || [],
+        quoteTicks: tickRes.quoteTicks || [],
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Indices tick update failed',
       });
     }
   });
