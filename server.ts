@@ -1837,9 +1837,10 @@ async function startServer() {
     });
   }
 
-  const PORT = 3000;
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`SignalDesk server running on http://0.0.0.0:${PORT}`);
+  const PORT = Number(process.env.PORT || 8001);
+  const HOST = process.env.HOST || '127.0.0.1';
+  app.listen(PORT, HOST, () => {
+    console.log(`SignalDesk server running on http://${HOST}:${PORT}`);
     // Warm up background Python + Gemini research pipeline for immediate morning dashboard readiness
     void runBackgroundResearchPipeline(false);
     // Periodic background refresh every 15 minutes

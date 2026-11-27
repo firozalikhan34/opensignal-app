@@ -5,7 +5,7 @@ const PYTHON_SCRIPT = path.resolve(process.cwd(), 'python', 'market_engine.py');
 
 export function runPythonEngine<T = unknown>(payload: Record<string, unknown>, timeoutMs = 15000): Promise<T> {
   return new Promise((resolve, reject) => {
-    const child = spawn('python3', [PYTHON_SCRIPT], {
+    const child = spawn(process.env.PYTHON_EXECUTABLE || 'python3', [PYTHON_SCRIPT], {
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
