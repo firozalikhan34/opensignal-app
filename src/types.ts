@@ -67,6 +67,25 @@ export interface BacktestStats {
   calibrationWeight: number;
 }
 
+export interface QualityGateItem {
+  key: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface RejectedSetupItem {
+  symbol: string;
+  name: string;
+  sector: string;
+  direction: 'BUY' | 'SELL';
+  ltp: number;
+  score: number;
+  gatesPassed: number;
+  stage: 'AI_COMMITTEE' | 'QUANT_GATE';
+  reason: string;
+}
+
 export interface IntradaySignal {
   symbol: string;
   name: string;
@@ -96,6 +115,11 @@ export interface IntradaySignal {
   backtest?: BacktestStats;
   sectorRelativeStrength?: number;
   sectorStatus?: 'LEADING' | 'LAGGING' | 'INLINE';
+  qualityGates?: QualityGateItem[];
+  gatesPassed?: number;
+  aiGrade?: 'A+' | 'A' | 'QUANT_ONLY';
+  aiThesis?: string;
+  invalidationRule?: string;
   generatedAt?: string;
   signalTimeIST?: string;
   technicalReasons: string[];
@@ -144,6 +168,19 @@ export interface MorningBrief {
   groundingSources: Array<{ title: string; uri: string }>;
   generatedAt: string;
   engineStatus: 'gemini_live' | 'python_technical_only';
+  committeeVerdict?: string;
+  standAside?: boolean;
+  approvedSetups?: Array<{
+    symbol: string;
+    grade: 'A+' | 'A';
+    thesis: string;
+    invalidationRule: string;
+  }>;
+  rejectedByAi?: Array<{
+    symbol: string;
+    direction: 'BUY' | 'SELL';
+    reason: string;
+  }>;
 }
 
 export type AlertCondition =
@@ -304,6 +341,15 @@ export interface DashboardPayload {
   marketNews: MarketNewsItem[];
   quotes: MarketQuote[];
   intradaySignals: IntradaySignal[];
+  rejectedSetups?: RejectedSetupItem[];
+  committeeSummary?: {
+    mode: 'AI_AND_QUANT' | 'QUANT_ONLY';
+    totalScanned: number;
+    shortlistedCount: number;
+    approvedCount: number;
+    standAside: boolean;
+    verdict: string;
+  };
   longTermPicks: LongTermPick[];
   morningBrief: MorningBrief | null;
   briefError: string | null;
@@ -359,3 +405,59 @@ export interface AdminOverview {
     note: string;
   }>;
 }
+
+export type PaperTradeSegment = 'STOCK' | 'INDEX';
+export type PaperTargetMode = 'TARGET_1' | 'TARGET_2' | 'CUSTOM';
+export type PaperEntryMode = 'LIVE' | 'SIGNAL_ENTRY';
+export type PaperTradeStatus = 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'CLOSED_MANUAL';
+
+export interface PaperTradeItem {
+  id: string;
+  userId: string;
+  segment: PaperTradeSegment;
+  symbol: string;
+  name: string;
+  direction: 'BUY' | 'SELL';
+  qty: number;
+  entryMode: PaperEntryMode;
+  entryPrice: number;
+  targetMode: PaperTargetMode;
+  targetPrice: number;
+  targetPrice1: number;
+  targetPrice2: number;
+  stopLoss: number;
+  status: PaperTradeStatus;
+  exitPrice: number | null;
+  realizedPnl: number | null;
+  realizedPnlPct: number | null;
+  signalTimeIST?: string;
+  openedAt: string;
+  openedAtIST: string;
+  closedAt: string | null;
+  closedAtIST: string | null;
+  livePrice: number;
+  unrealizedPnl: number;
+  unrealizedPnlPct: number;
+  investedValue: number;
+}
+
+export interface PaperPortfolioPayload {
+  account: {
+    startingCapital: number;
+    availableBalance: number;
+    usedMargin: number;
+    realizedPnl: number;
+    unrealizedPnl: number;
+    totalEquity: number;
+    openCount: number;
+    closedCount: number;
+    wins: number;
+    losses: number;
+    winRatePct: number | null;
+  };
+  openTrades: PaperTradeItem[];
+  closedTrades: PaperTradeItem[];
+  autoResolved: PaperTradeItem[];
+  updatedAt: string;
+}
+

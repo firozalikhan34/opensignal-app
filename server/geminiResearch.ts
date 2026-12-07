@@ -1,4 +1,4 @@
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { GroundingSource, MorningBrief } from './storage.ts';
 
 export interface SignalSummaryInput {
@@ -7,6 +7,13 @@ export interface SignalSummaryInput {
   sector: string;
   direction: 'BUY' | 'SELL';
   ltp: number;
+  entryPrice: number;
+  targetPrice1: number;
+  stopLoss: number;
+  riskRewardRatio: string;
+  score: number;
+  gatesPassed: number;
+  failedGates: string[];
   rsi14: number;
   macdHist: number;
   vwap: number;
@@ -14,7 +21,11 @@ export interface SignalSummaryInput {
   mtfAligned?: number;
   backtestWinRate?: number;
   pcr?: number;
+  callWall?: number;
+  putWall?: number;
   sectorStatus?: string;
+  sectorRelativeStrength?: number;
+  isLockedToday?: boolean;
 }
 
 export interface LongTermInput {
@@ -72,24 +83,12 @@ function getAiClient(): GoogleGenAI | null {
   });
 }
 
-function extractJsonObject(raw: string): Record<string, unknown> {
-  const trimmed = raw.trim();
-  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
-  const start = candidate.indexOf('{');
-  const end = candidate.lastIndexOf('}');
-  if (start === -1 || end === -1 || end <= start) {
-    throw new Error('Model response did not contain a valid JSON object');
-  }
-  return JSON.parse(candidate.slice(start, end + 1)) as Record<string, unknown>;
-}
-
 function formatGeminiError(err: unknown): { message: string; isRateLimited: boolean } {
   const raw = err instanceof Error ? err.message : String(err);
   if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED') || raw.includes('quota')) {
     return {
       message:
-        'Gemini API quota limit reached (429 RESOURCE_EXHAUSTED). Wait for quota reset or select a billing-enabled API key in Settings > Secrets. Live market prices and Python technical signals remain active.',
+        'Gemini API quota limit reached (429 RESOURCE_EXHAUSTED). Wait for quota reset or select a billing-enabled API key in Settings > Secrets. Quantitative quality gates remain active.',
       isRateLimited: true,
     };
   }
@@ -104,7 +103,7 @@ function formatGeminiError(err: unknown): { message: string; isRateLimited: bool
 }
 
 export async function generateMorningResearch(
-  intradaySignals: SignalSummaryInput[],
+  shortlistCandidates: SignalSummaryInput[],
   longTermPicks: LongTermInput[],
   indices: IndexSummaryInput[] = [],
   marketNews: MarketNewsInput[] = [],
@@ -116,31 +115,58 @@ export async function generateMorningResearch(
     return {
       brief: null,
       error:
-        'GEMINI_API_KEY is not configured in Settings > Secrets. Add it to enable AI market news synthesis.',
+        'GEMINI_API_KEY is not configured in Settings > Secrets. Add it to activate the AI Trade Committee gatekeeper.',
       isRateLimited: false,
     };
   }
 
   const indexList = indices
-    .map((i) => `${i.label}: ${i.ltp.toLocaleString('en-IN')} (${i.changePct >= 0 ? '+' : ''}${i.changePct}%)`)
+    .map(
+      (i) =>
+        `${i.label}: ${i.ltp.toLocaleString('en-IN')} (${i.changePct >= 0 ? '+' : ''}${i.changePct}%)`
+    )
     .join(' | ');
 
   const sectorBlock = sectorRotation
     .slice(0, 5)
-    .map((s) => `${s.sector}: ${s.avgChangePct >= 0 ? '+' : ''}${s.avgChangePct}% (RS ${s.relativeStrength >= 0 ? '+' : ''}${s.relativeStrength}%, ${s.status})`)
+    .map(
+      (s) =>
+        `${s.sector}: ${s.avgChangePct >= 0 ? '+' : ''}${s.avgChangePct}% (RS ${
+          s.relativeStrength >= 0 ? '+' : ''
+        }${s.relativeStrength}%, ${s.status})`
+    )
     .join(' | ');
 
   const newsBlock =
     marketNews.length > 0
       ? marketNews.map((n, idx) => `${idx + 1}. [${n.source}] ${n.title}`).join('\n')
-      : 'No live RSS headlines fetched; evaluate using index momentum and stock technicals.';
+      : 'No live RSS headlines fetched; rely strictly on index tone, VIX regime, and quantitative structure.';
 
-  const intradayList = intradaySignals
-    .map(
-      (s) =>
-        `${s.symbol} (${s.name}, ${s.sector}) — Python Signal: ${s.direction}, LTP: ₹${s.ltp}, RSI14: ${s.rsi14}, MACD Hist: ${s.macdHist}, VWAP: ₹${s.vwap}, Vol Surge: ${s.volSurge}x, MTF: ${s.mtfAligned ?? 2}/3, PCR: ${s.pcr ?? 1.0}, Backtest WinRate: ${s.backtestWinRate ?? 55}%, Sector: ${s.sectorStatus ?? 'INLINE'}`
-    )
-    .join('\n');
+  const candidateList =
+    shortlistCandidates.length > 0
+      ? shortlistCandidates
+          .map(
+            (s) =>
+              `${s.symbol} (${s.name}, ${s.sector}) — Side: ${s.direction}${
+                s.isLockedToday ? ' [ALREADY_LOCKED_TODAY]' : ''
+              }, Score: ${s.score}, Gates: ${s.gatesPassed}/6${
+                s.failedGates.length ? ` (Missed: ${s.failedGates.join(', ')})` : ''
+              }, LTP: ₹${s.ltp}, Entry: ₹${s.entryPrice}, T1: ₹${s.targetPrice1}, SL: ₹${
+                s.stopLoss
+              }, R:R ${s.riskRewardRatio}, RSI14: ${s.rsi14}, MACD Hist: ${
+                s.macdHist
+              }, VWAP: ₹${s.vwap}, Vol Surge: ${s.volSurge}x, MTF: ${
+                s.mtfAligned ?? 0
+              }/3, PCR: ${s.pcr ?? 1.0}, CallWall: ₹${s.callWall ?? 0}, PutWall: ₹${
+                s.putWall ?? 0
+              }, Backtest Win: ${s.backtestWinRate ?? 55}%, Sector: ${
+                s.sectorStatus ?? 'INLINE'
+              } (${(s.sectorRelativeStrength ?? 0) >= 0 ? '+' : ''}${
+                s.sectorRelativeStrength ?? 0
+              }%)`
+          )
+          .join('\n')
+      : '0 candidates passed the strict Stage-1 6-point quantitative filter today.';
 
   const ltList = longTermPicks
     .map(
@@ -149,7 +175,16 @@ export async function generateMorningResearch(
     )
     .join('\n');
 
-  const prompt = `You are an institutional Indian equity market research analyst preparing the intraday Morning Research Brief for NSE/BSE traders.
+  const prompt = `You are the Chief Investment Risk Committee for an institutional Indian equity desk.
+Your mandate is QUALITY OVER QUANTITY — no bulk noise, and NO fixed minimum or maximum trade count. Decide purely on technical alignment, market regime, VIX, options walls, backtest edge, and news/event risks how many setups (0, 1, 2, 4, 5, or more) genuinely qualify as institutional A+ / A setups today.
+
+Rules for your AI Rejection Committee review:
+1. Review every candidate in the Stage-1 Quantitative Shortlist below. Approve ONLY the setups that genuinely deserve institutional conviction today — there is NO maximum cap and NO minimum quota (set standAside=true with approvedSetups=[] if zero setups qualify).
+2. Never invent new symbols outside the Quantitative Shortlist below.
+3. Any candidate marked [ALREADY_LOCKED_TODAY] should remain in approvedSetups unless an acute HIGH_EVENT_RISK news shock occurred.
+4. Reject weak or trapped setups: e.g., overhead Call Wall / Put Wall too close to Target 1, counter-sector drag, negative backtest edge, elevated event/earnings/RBI risk, missing volume confirmation, or overextended RSI chasing.
+5. For every approved setup, assign grade A+ (6/6 or exceptional alignment) or A (high conviction), and write a crisp 2-sentence institutional thesis AND a specific invalidationRule (price/VWAP/time condition that voids the trade).
+6. For every rejected candidate from the shortlist, give a concise institutional reason why it was rejected.
 
 Live Benchmark Indices:
 ${indexList || 'NIFTY 50, SENSEX, BANK NIFTY'}
@@ -157,58 +192,157 @@ ${indexList || 'NIFTY 50, SENSEX, BANK NIFTY'}
 India VIX Volatility Regime:
 ${vixRegime ? `VIX ${vixRegime.value} (${vixRegime.regime}) — ${vixRegime.advisory}` : 'Normal Volatility'}
 
-Sector Relative Strength Rotation vs NIFTY 50:
+Sector Relative Strength vs NIFTY 50:
 ${sectorBlock || 'Balanced across sectors'}
 
 Latest Indian Market News Headlines:
 ${newsBlock}
 
-Top Intraday Technical Candidates (ranked by Python multi-factor engine):
-${intradayList}
+Stage-1 Quantitative Shortlist (${shortlistCandidates.length} candidates passing core quant score & R:R/OI gates):
+${candidateList}
 
-Top Long-Term Accumulation Candidates:
-${ltList}
-
-Return ONLY a valid JSON object matching this exact structure:
-{
-  "headline": "Concise 8-12 word morning market summary headline",
-  "marketBias": "BULLISH" | "BEARISH" | "NEUTRAL_VOLATILE",
-  "niftyOutlook": "2 sentences summarizing index tone (NIFTY/SENSEX/Bank Nifty), VIX volatility regime, and intraday expectation",
-  "globalCues": "1-2 sentences synthesizing the headlines above, sector rotation leaders/laggards, and institutional cues",
-  "volatilityWarning": "1 clear risk management note for capital protection during today's session",
-  "keyCatalysts": [
-    "Catalyst bullet 1",
-    "Catalyst bullet 2",
-    "Catalyst bullet 3"
-  ],
-  "signalInsights": {
-    "SYMBOL": {
-      "newsCatalyst": "1 concise sentence linking news/sector factor to the stock",
-      "macroFactor": "Short label like Sector Tailwind / Rate Sensitivity / Earnings Momentum",
-      "riskNote": "1 concise risk note",
-      "sentimentScore": 0.45,
-      "sentimentLabel": "BULLISH" | "BEARISH" | "NEUTRAL",
-      "eventRisk": "LOW" | "ELEVATED" | "HIGH_EVENT_RISK",
-      "eventReason": "Short 5-8 word note on earnings/RBI/regulatory event risk"
-    }
-  },
-  "longTermThemes": {
-    "SYMBOL": "1-2 sentence fundamental & sector thesis for 6-12 month holding"
-  }
-}`;
+Long-Term Accumulation Candidates:
+${ltList}`;
 
   try {
     const response = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite',
+      model: 'gemini-4-hydrogen',
       contents: prompt,
       config: {
+        systemInstruction:
+          'Act as a disciplined Indian equities risk committee prioritizing capital preservation and genuine high-conviction setups over bulk signals, with no fixed minimum or maximum quota.',
         responseMimeType: 'application/json',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            headline: { type: Type.STRING },
+            marketBias: { type: Type.STRING },
+            standAside: { type: Type.BOOLEAN },
+            committeeVerdict: { type: Type.STRING },
+            niftyOutlook: { type: Type.STRING },
+            globalCues: { type: Type.STRING },
+            volatilityWarning: { type: Type.STRING },
+            keyCatalysts: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+            approvedSetups: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  symbol: { type: Type.STRING },
+                  grade: { type: Type.STRING },
+                  thesis: { type: Type.STRING },
+                  invalidationRule: { type: Type.STRING },
+                },
+                required: ['symbol', 'grade', 'thesis', 'invalidationRule'],
+              },
+            },
+            rejectedByAi: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  symbol: { type: Type.STRING },
+                  direction: { type: Type.STRING },
+                  reason: { type: Type.STRING },
+                },
+                required: ['symbol', 'direction', 'reason'],
+              },
+            },
+            signalInsightsList: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  symbol: { type: Type.STRING },
+                  newsCatalyst: { type: Type.STRING },
+                  macroFactor: { type: Type.STRING },
+                  riskNote: { type: Type.STRING },
+                  sentimentScore: { type: Type.NUMBER },
+                  sentimentLabel: { type: Type.STRING },
+                  eventRisk: { type: Type.STRING },
+                  eventReason: { type: Type.STRING },
+                },
+                required: [
+                  'symbol',
+                  'newsCatalyst',
+                  'macroFactor',
+                  'riskNote',
+                  'sentimentScore',
+                  'sentimentLabel',
+                  'eventRisk',
+                ],
+              },
+            },
+            longTermThemesList: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  symbol: { type: Type.STRING },
+                  theme: { type: Type.STRING },
+                },
+                required: ['symbol', 'theme'],
+              },
+            },
+          },
+          required: [
+            'headline',
+            'marketBias',
+            'standAside',
+            'committeeVerdict',
+            'niftyOutlook',
+            'globalCues',
+            'volatilityWarning',
+            'keyCatalysts',
+            'approvedSetups',
+            'rejectedByAi',
+            'signalInsightsList',
+            'longTermThemesList',
+          ],
+        },
       },
     });
 
-    const text = response.text || '';
-    const parsed = extractJsonObject(text);
+    const rawText = (response.text ?? '{}').trim();
+    const parsed = JSON.parse(rawText) as {
+      headline?: string;
+      marketBias?: string;
+      standAside?: boolean;
+      committeeVerdict?: string;
+      niftyOutlook?: string;
+      globalCues?: string;
+      volatilityWarning?: string;
+      keyCatalysts?: string[];
+      approvedSetups?: Array<{
+        symbol: string;
+        grade: string;
+        thesis: string;
+        invalidationRule: string;
+      }>;
+      rejectedByAi?: Array<{
+        symbol: string;
+        direction: string;
+        reason: string;
+      }>;
+      signalInsightsList?: Array<{
+        symbol: string;
+        newsCatalyst: string;
+        macroFactor: string;
+        riskNote: string;
+        sentimentScore?: number;
+        sentimentLabel?: string;
+        eventRisk?: string;
+        eventReason?: string;
+      }>;
+      longTermThemesList?: Array<{
+        symbol: string;
+        theme: string;
+      }>;
+    };
 
     const groundingSources: GroundingSource[] = [];
     const seen = new Set<string>();
@@ -233,8 +367,81 @@ Return ONLY a valid JSON object matching this exact structure:
     const marketBias: MorningBrief['marketBias'] =
       rawBias === 'BULLISH' || rawBias === 'BEARISH' ? rawBias : 'NEUTRAL_VOLATILE';
 
+    const validSymbols = new Set(shortlistCandidates.map((c) => c.symbol));
+    const candidateDirMap = new Map(shortlistCandidates.map((c) => [c.symbol, c.direction]));
+
+    const approvedSetups: NonNullable<MorningBrief['approvedSetups']> = [];
+    const seenApproved = new Set<string>();
+    for (const item of parsed.approvedSetups || []) {
+      const sym = String(item.symbol || '').trim().toUpperCase();
+      if (!validSymbols.has(sym) || seenApproved.has(sym)) continue;
+      seenApproved.add(sym);
+      approvedSetups.push({
+        symbol: sym,
+        grade: String(item.grade || '').toUpperCase().includes('A+') ? 'A+' : 'A',
+        thesis: String(item.thesis || '').trim(),
+        invalidationRule: String(item.invalidationRule || '').trim(),
+      });
+    }
+
+    const standAside = Boolean(parsed.standAside) || approvedSetups.length === 0;
+    const rejectedByAi: NonNullable<MorningBrief['rejectedByAi']> = [];
+    for (const r of parsed.rejectedByAi || []) {
+      const sym = String(r.symbol || '').trim().toUpperCase();
+      if (!sym || seenApproved.has(sym)) continue;
+      const dir =
+        candidateDirMap.get(sym) ||
+        (String(r.direction || '').toUpperCase() === 'SELL' ? 'SELL' : 'BUY');
+      rejectedByAi.push({
+        symbol: sym,
+        direction: dir,
+        reason: String(r.reason || 'Vetoed by AI Risk Committee').trim(),
+      });
+    }
+
+    // Ensure any shortlist candidate not in approvedSetups & not yet in rejectedByAi is recorded cleanly
+    for (const cand of shortlistCandidates) {
+      if (!seenApproved.has(cand.symbol) && !rejectedByAi.some((x) => x.symbol === cand.symbol)) {
+        rejectedByAi.push({
+          symbol: cand.symbol,
+          direction: cand.direction,
+          reason: standAside
+            ? 'Session stand-aside posture — avoided lower-conviction entries'
+            : 'Excluded by AI Committee in favor of higher-conviction setups',
+        });
+      }
+    }
+
+    const signalInsights: MorningBrief['signalInsights'] = {};
+    for (const ins of parsed.signalInsightsList || []) {
+      const sym = String(ins.symbol || '').trim().toUpperCase();
+      if (!sym) continue;
+      const rawSent = String(ins.sentimentLabel || 'NEUTRAL').toUpperCase();
+      const rawRisk = String(ins.eventRisk || 'LOW').toUpperCase();
+      signalInsights[sym] = {
+        newsCatalyst: String(ins.newsCatalyst || ''),
+        macroFactor: String(ins.macroFactor || ''),
+        riskNote: String(ins.riskNote || ''),
+        sentimentScore:
+          typeof ins.sentimentScore === 'number' ? Number(ins.sentimentScore.toFixed(2)) : 0,
+        sentimentLabel:
+          rawSent === 'BULLISH' || rawSent === 'BEARISH' ? rawSent : 'NEUTRAL',
+        eventRisk:
+          rawRisk === 'HIGH_EVENT_RISK' || rawRisk === 'ELEVATED' ? rawRisk : 'LOW',
+        eventReason: ins.eventReason ? String(ins.eventReason) : undefined,
+      };
+    }
+
+    const longTermThemes: Record<string, string> = {};
+    for (const lt of parsed.longTermThemesList || []) {
+      const sym = String(lt.symbol || '').trim().toUpperCase();
+      if (sym && lt.theme) {
+        longTermThemes[sym] = String(lt.theme);
+      }
+    }
+
     const brief: MorningBrief = {
-      headline: String(parsed.headline || 'Indian Equities Morning Research Brief'),
+      headline: String(parsed.headline || 'Indian Equities AI Committee Brief'),
       marketBias,
       niftyOutlook: String(parsed.niftyOutlook || ''),
       globalCues: String(parsed.globalCues || ''),
@@ -242,11 +449,15 @@ Return ONLY a valid JSON object matching this exact structure:
       keyCatalysts: Array.isArray(parsed.keyCatalysts)
         ? parsed.keyCatalysts.map((c) => String(c)).slice(0, 4)
         : [],
-      signalInsights: (parsed.signalInsights as MorningBrief['signalInsights']) || {},
-      longTermThemes: (parsed.longTermThemes as MorningBrief['longTermThemes']) || {},
+      signalInsights,
+      longTermThemes,
       groundingSources: groundingSources.slice(0, 6),
       generatedAt: new Date().toISOString(),
       engineStatus: 'gemini_live',
+      committeeVerdict: String(parsed.committeeVerdict || '').trim(),
+      standAside,
+      approvedSetups: standAside ? [] : approvedSetups,
+      rejectedByAi,
     };
 
     return { brief, error: null, isRateLimited: false };

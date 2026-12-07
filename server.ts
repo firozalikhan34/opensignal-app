@@ -5,10 +5,12 @@ import path from 'node:path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import {
+  clearSessionCookie,
   createAuthToken,
   requireAdmin,
   requireAuth,
   sanitizeUser,
+  setSessionCookie,
   type AuthenticatedRequest,
 } from './server/auth.ts';
 import { generateMorningResearch } from './server/geminiResearch.ts';
@@ -21,6 +23,10 @@ import {
   writeStore,
   type LockedSignalRecord,
   type MorningBrief,
+  type PaperEntryMode,
+  type PaperTargetMode,
+  type PaperTradeRecord,
+  type PaperTradeSegment,
   type SignalScope,
   type UserAlertRecord,
   type UserRecord,
@@ -63,6 +69,56 @@ interface SectorRotationItem {
   status: 'LEADING' | 'LAGGING' | 'INLINE';
 }
 
+interface QualityGateOutput {
+  key: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+interface QuantRejectionOutput {
+  symbol: string;
+  name: string;
+  sector: string;
+  direction: 'BUY' | 'SELL';
+  ltp: number;
+  score: number;
+  gatesPassed: number;
+  stage: 'AI_COMMITTEE' | 'QUANT_GATE';
+  reason: string;
+}
+
+interface PythonSignalItem extends Record<string, unknown> {
+  symbol: string;
+  name: string;
+  sector: string;
+  direction: 'BUY' | 'SELL';
+  conviction?: 'HIGH' | 'MODERATE';
+  score?: number;
+  ltp: number;
+  entryPrice: number;
+  targetPrice1: number;
+  targetPrice2: number;
+  stopLoss: number;
+  riskRewardRatio?: string;
+  rsi14: number;
+  macdHist: number;
+  vwap: number;
+  volSurge: number;
+  mtf?: { alignedCount: number };
+  backtest?: { winRatePct: number };
+  optionStructure?: { pcr: number; callWall?: number; putWall?: number };
+  sectorStatus?: string;
+  sectorRelativeStrength?: number;
+  qualityGates?: QualityGateOutput[];
+  gatesPassed?: number;
+  aiGrade?: 'A+' | 'A' | 'QUANT_ONLY';
+  aiThesis?: string;
+  invalidationRule?: string;
+  generatedAt?: string;
+  signalTimeIST?: string;
+}
+
 interface PythonAnalysisOutput {
   ok: boolean;
   generatedAt: string;
@@ -72,29 +128,10 @@ interface PythonAnalysisOutput {
   indices: IndexQuoteOutput[];
   marketNews?: MarketNewsItem[];
   quotes: Array<Record<string, unknown> & { symbol: string; name: string; ltp: number }>;
-  intradaySignals: Array<Record<string, unknown> & {
-    symbol: string;
-    name: string;
-    sector: string;
-    direction: 'BUY' | 'SELL';
-    conviction?: 'HIGH' | 'MODERATE';
-    score?: number;
-    ltp: number;
-    entryPrice: number;
-    targetPrice1: number;
-    targetPrice2: number;
-    stopLoss: number;
-    rsi14: number;
-    macdHist: number;
-    vwap: number;
-    volSurge: number;
-    mtf?: { alignedCount: number };
-    backtest?: { winRatePct: number };
-    optionStructure?: { pcr: number };
-    sectorStatus?: string;
-    generatedAt?: string;
-    signalTimeIST?: string;
-  }>;
+  intradaySignals: PythonSignalItem[];
+  shortlistCandidates?: PythonSignalItem[];
+  quantRejections?: QuantRejectionOutput[];
+  totalScanned?: number;
   longTermPicks: Array<Record<string, unknown> & {
     symbol: string;
     name: string;
@@ -584,7 +621,7 @@ async function getFreshMarketAnalysis(force = false, includeNews = false): Promi
         hitPrice: h.hitPrice,
         createdAt: h.createdAt,
       }));
-    const lockedSignals = getLockedSignalsForScope('intraday');
+    const lockedSignals = getLockedSignalsForScope('intraday_aplus');
     const result = await runPythonEngine<PythonAnalysisOutput>({
       command: 'fetch_and_analyze',
       brokers: store.brokers,
@@ -596,7 +633,6 @@ async function getFreshMarketAnalysis(force = false, includeNews = false): Promi
     if (!result.ok) {
       throw new Error(result.error || 'Python analysis failed');
     }
-    result.intradaySignals = lockAndHydrateSignals('intraday', result.intradaySignals || []);
     if (result.marketNews && result.marketNews.length > 0) {
       cachedNews = result.marketNews;
     }
@@ -616,6 +652,112 @@ async function getFreshMarketAnalysis(force = false, includeNews = false): Promi
       marketInFlight = null;
     }
   }
+}
+
+function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
+  const shortlist = market.shortlistCandidates || market.intradaySignals || [];
+  const quantRejects = market.quantRejections || [];
+  const totalScanned = market.totalScanned || market.quotes.length;
+  const brief = cachedBrief;
+
+  if (brief && brief.engineStatus === 'gemini_live') {
+    const approvedMap = new Map(
+      (brief.approvedSetups || []).map((a) => [a.symbol.toUpperCase(), a])
+    );
+    const aiRejectMap = new Map(
+      (brief.rejectedByAi || []).map((r) => [r.symbol.toUpperCase(), r])
+    );
+
+    const approvedRaw = brief.standAside
+      ? []
+      : shortlist
+          .filter((s) => approvedMap.has(s.symbol.toUpperCase()))
+          .map((s) => {
+            const info = approvedMap.get(s.symbol.toUpperCase())!;
+            return {
+              ...s,
+              aiGrade: info.grade,
+              aiThesis: info.thesis,
+              invalidationRule: info.invalidationRule,
+            };
+          });
+
+    const lockedApproved =
+      approvedRaw.length > 0 ? lockAndHydrateSignals('intraday_aplus', approvedRaw) : [];
+
+    const aiRejections: QuantRejectionOutput[] = [];
+    for (const s of shortlist) {
+      if (approvedMap.has(s.symbol.toUpperCase()) && !brief.standAside) continue;
+      const rInfo = aiRejectMap.get(s.symbol.toUpperCase());
+      aiRejections.push({
+        symbol: s.symbol,
+        name: s.name,
+        sector: s.sector,
+        direction: s.direction,
+        ltp: s.ltp,
+        score: Number(s.score || 0),
+        gatesPassed: Number(s.gatesPassed || 0),
+        stage: 'AI_COMMITTEE',
+        reason:
+          rInfo?.reason ||
+          (brief.standAside
+            ? 'AI Committee advised Stand Aside for capital protection'
+            : 'Vetoed by AI Trade Committee after risk/event review'),
+      });
+    }
+
+    const rejectedSetups = [...aiRejections, ...quantRejects];
+    const verdict =
+      brief.committeeVerdict ||
+      (lockedApproved.length > 0
+        ? `${lockedApproved.length} high-conviction setup${
+            lockedApproved.length === 1 ? '' : 's'
+          } cleared both 6-point quantitative gates and AI Risk Committee.`
+        : 'AI Risk Committee advised standing aside — 0 setups cleared all institutional filters today.');
+
+    return {
+      intradaySignals: lockedApproved,
+      rejectedSetups,
+      committeeSummary: {
+        mode: 'AI_AND_QUANT' as const,
+        totalScanned,
+        shortlistedCount: shortlist.length,
+        approvedCount: lockedApproved.length,
+        standAside: lockedApproved.length === 0,
+        verdict,
+      },
+    };
+  }
+
+  // Fallback when AI Committee has not completed or key is unavailable: Stage-1 quantitative candidates without arbitrary count cap
+  const quantCandidates = shortlist.map((s) => ({
+    ...s,
+    aiGrade: 'QUANT_ONLY' as const,
+  }));
+  const finalSignals = researchInFlight
+    ? quantCandidates
+    : lockAndHydrateSignals('intraday_aplus', quantCandidates);
+
+  const verdict = researchInFlight
+    ? 'AI Trade Committee is reviewing the Stage-1 quantitative shortlist...'
+    : finalSignals.length > 0
+    ? `${finalSignals.length} setup${
+        finalSignals.length === 1 ? '' : 's'
+      } cleared Stage-1 quantitative gates (AI Committee review pending/unavailable).`
+    : '0 setups passed the quantitative quality gates today — stand aside.';
+
+  return {
+    intradaySignals: finalSignals,
+    rejectedSetups: quantRejects,
+    committeeSummary: {
+      mode: 'QUANT_ONLY' as const,
+      totalScanned,
+      shortlistedCount: shortlist.length,
+      approvedCount: finalSignals.length,
+      standAside: finalSignals.length === 0,
+      verdict,
+    },
+  };
 }
 
 async function getFreshMscAnalysis(force = false): Promise<MscAnalysisOutput> {
@@ -707,13 +849,27 @@ async function runBackgroundResearchPipeline(forceMarket = false, manualTrigger 
     try {
       const market = await getFreshMarketAnalysis(forceMarket, true);
       const newsToUse = (market.marketNews && market.marketNews.length > 0) ? market.marketNews : cachedNews;
+      const shortlist = market.shortlistCandidates || market.intradaySignals || [];
+      const lockedTodaySet = new Set(
+        getLockedSignalsForScope('intraday_aplus').map((x) => x.symbol)
+      );
+
       const { brief, error, isRateLimited } = await generateMorningResearch(
-        market.intradaySignals.map((s) => ({
+        shortlist.map((s) => ({
           symbol: s.symbol,
           name: s.name,
           sector: s.sector,
           direction: s.direction,
           ltp: s.ltp,
+          entryPrice: s.entryPrice,
+          targetPrice1: s.targetPrice1,
+          stopLoss: s.stopLoss,
+          riskRewardRatio: String(s.riskRewardRatio || '1 : 1.8'),
+          score: Number(s.score || 0),
+          gatesPassed: Number(s.gatesPassed || 0),
+          failedGates: (s.qualityGates || [])
+            .filter((g) => !g.passed)
+            .map((g) => `${g.label} (${g.detail})`),
           rsi14: s.rsi14,
           macdHist: s.macdHist,
           vwap: s.vwap,
@@ -721,7 +877,11 @@ async function runBackgroundResearchPipeline(forceMarket = false, manualTrigger 
           mtfAligned: s.mtf?.alignedCount,
           backtestWinRate: s.backtest?.winRatePct,
           pcr: s.optionStructure?.pcr,
+          callWall: s.optionStructure?.callWall,
+          putWall: s.optionStructure?.putWall,
           sectorStatus: s.sectorStatus,
+          sectorRelativeStrength: s.sectorRelativeStrength,
+          isLockedToday: lockedTodaySet.has(s.symbol),
         })),
         market.longTermPicks.map((p) => ({
           symbol: p.symbol,
@@ -744,23 +904,26 @@ async function runBackgroundResearchPipeline(forceMarket = false, manualTrigger 
         cachedBrief = brief;
         cachedBriefError = null;
         geminiCooldownUntil = 0;
+        const filtered = buildQualityFilteredMarketView(market);
+        market.intradaySignals = filtered.intradaySignals;
       } else {
-        cachedBriefError = error || 'Gemini research unavailable';
+        cachedBriefError = error || 'Gemini AI Committee unavailable';
         if (isRateLimited) {
           geminiCooldownUntil = Date.now() + 15 * 60 * 1000;
         }
       }
 
       const store = readStore();
+      const approvedCount = brief ? (brief.standAside ? 0 : (brief.approvedSetups || []).length) : shortlist.length;
       store.researchLog.unshift({
         id: `res_${crypto.randomBytes(4).toString('hex')}`,
         timestamp: new Date().toISOString(),
         dataSource: market.dataSource,
-        signalCount: market.intradaySignals.length,
+        signalCount: approvedCount,
         marketBias: brief ? brief.marketBias : 'TECHNICAL_ONLY',
         note: brief
-          ? `Morning brief synthesized (${brief.groundingSources.length} sources)`
-          : `Python scan complete (${cachedBriefError})`,
+          ? `AI Committee approved ${approvedCount}/${shortlist.length} shortlisted setups`
+          : `Quant Gatekeeper active (${cachedBriefError})`,
       });
       store.researchLog = store.researchLog.slice(0, 25);
       writeStore(store);
@@ -1047,6 +1210,279 @@ function syncSignalTrackRecord(market: PythonAnalysisOutput) {
   };
 }
 
+interface PaperMarketLookupItem {
+  symbol: string;
+  name: string;
+  segment: PaperTradeSegment;
+  ltp: number;
+  signal?: {
+    direction: 'BUY' | 'SELL';
+    entryPrice: number;
+    targetPrice1: number;
+    targetPrice2: number;
+    stopLoss: number;
+    signalTimeIST?: string;
+  };
+}
+
+async function ensurePaperMarketCaches(): Promise<Map<string, PaperMarketLookupItem>> {
+  const tasks: Promise<unknown>[] = [];
+  if (!cachedMarket) {
+    tasks.push(getFreshMarketAnalysis(false, false).catch(() => null));
+  }
+  if (!cachedIndices) {
+    tasks.push(getFreshIndicesAnalysis(false).catch(() => null));
+  }
+  if (tasks.length > 0) {
+    await Promise.all(tasks);
+  }
+
+  const map = new Map<string, PaperMarketLookupItem>();
+
+  if (cachedMarket) {
+    const sigMap = new Map(cachedMarket.intradaySignals.map((s) => [s.symbol, s]));
+    for (const q of cachedMarket.quotes) {
+      const s = sigMap.get(q.symbol);
+      map.set(q.symbol, {
+        symbol: q.symbol,
+        name: q.name,
+        segment: 'STOCK',
+        ltp: Number(q.ltp || 0),
+        signal: s
+          ? {
+              direction: s.direction,
+              entryPrice: Number(s.entryPrice || q.ltp),
+              targetPrice1: Number(s.targetPrice1 || q.ltp),
+              targetPrice2: Number(s.targetPrice2 || s.targetPrice1 || q.ltp),
+              stopLoss: Number(s.stopLoss || q.ltp),
+              signalTimeIST: s.signalTimeIST,
+            }
+          : undefined,
+      });
+    }
+    for (const s of cachedMarket.intradaySignals) {
+      if (!map.has(s.symbol)) {
+        map.set(s.symbol, {
+          symbol: s.symbol,
+          name: s.name,
+          segment: 'STOCK',
+          ltp: Number(s.ltp || 0),
+          signal: {
+            direction: s.direction,
+            entryPrice: Number(s.entryPrice || s.ltp),
+            targetPrice1: Number(s.targetPrice1 || s.ltp),
+            targetPrice2: Number(s.targetPrice2 || s.targetPrice1 || s.ltp),
+            stopLoss: Number(s.stopLoss || s.ltp),
+            signalTimeIST: s.signalTimeIST,
+          },
+        });
+      }
+    }
+  }
+
+  if (cachedIndices) {
+    const idxSigMap = new Map(cachedIndices.signals.map((s) => [s.symbol, s]));
+    for (const q of cachedIndices.quotes) {
+      const s = idxSigMap.get(q.symbol) as
+        | {
+            direction: 'BUY' | 'SELL';
+            entryPrice?: number;
+            targetPrice1?: number;
+            targetPrice2?: number;
+            stopLoss?: number;
+            signalTimeIST?: string;
+            ltp: number;
+          }
+        | undefined;
+      map.set(q.symbol, {
+        symbol: q.symbol,
+        name: q.name,
+        segment: 'INDEX',
+        ltp: Number(q.ltp || 0),
+        signal: s
+          ? {
+              direction: s.direction,
+              entryPrice: Number(s.entryPrice ?? q.ltp),
+              targetPrice1: Number(s.targetPrice1 ?? q.ltp),
+              targetPrice2: Number(s.targetPrice2 ?? s.targetPrice1 ?? q.ltp),
+              stopLoss: Number(s.stopLoss ?? q.ltp),
+              signalTimeIST: s.signalTimeIST,
+            }
+          : undefined,
+      });
+    }
+    for (const b of cachedIndices.benchmarks || []) {
+      const existing = map.get(b.symbol);
+      if (existing && b.ltp > 0) {
+        existing.ltp = b.ltp;
+      }
+    }
+  }
+
+  // Also ensure 1s SSE Nifty/Sensex/BankNifty updates override with freshest core index LTP
+  if (cachedMarket?.indices) {
+    for (const b of cachedMarket.indices) {
+      const existing = map.get(b.symbol);
+      if (existing && b.ltp > 0) {
+        existing.ltp = b.ltp;
+      }
+    }
+  }
+
+  return map;
+}
+
+const DEFAULT_PAPER_CAPITAL = 1000000; // ₹10,00,000 virtual capital
+
+function computeTradePnl(
+  direction: 'BUY' | 'SELL',
+  entryPrice: number,
+  exitOrLtp: number,
+  qty: number
+): { pnl: number; pnlPct: number } {
+  const raw =
+    direction === 'BUY'
+      ? (exitOrLtp - entryPrice) * qty
+      : (entryPrice - exitOrLtp) * qty;
+  const pnl = Number(raw.toFixed(2));
+  const invested = Math.max(entryPrice * qty, 0.01);
+  const pnlPct = Number(((pnl / invested) * 100).toFixed(2));
+  return { pnl, pnlPct };
+}
+
+function decoratePaperTrade(
+  trade: PaperTradeRecord,
+  livePriceMap: Map<string, PaperMarketLookupItem>
+) {
+  const liveLtp = livePriceMap.get(trade.symbol)?.ltp || trade.exitPrice || trade.entryPrice;
+  const evalPrice = trade.status === 'OPEN' ? liveLtp : trade.exitPrice ?? liveLtp;
+  const { pnl, pnlPct } = computeTradePnl(trade.direction, trade.entryPrice, evalPrice, trade.qty);
+  return {
+    ...trade,
+    livePrice: Number(liveLtp.toFixed(2)),
+    unrealizedPnl: trade.status === 'OPEN' ? pnl : 0,
+    unrealizedPnlPct: trade.status === 'OPEN' ? pnlPct : 0,
+    investedValue: Number((trade.entryPrice * trade.qty).toFixed(2)),
+  };
+}
+
+function buildPaperPortfolioForUser(
+  userId: string,
+  livePriceMap: Map<string, PaperMarketLookupItem>
+) {
+  const store = readStore();
+  let changed = false;
+
+  let account = store.paperAccounts.find((a) => a.userId === userId);
+  if (!account) {
+    account = {
+      userId,
+      startingCapital: DEFAULT_PAPER_CAPITAL,
+      updatedAt: new Date().toISOString(),
+    };
+    store.paperAccounts.push(account);
+    changed = true;
+  }
+
+  const autoResolved: ReturnType<typeof decoratePaperTrade>[] = [];
+
+  for (const trade of store.paperTrades) {
+    if (trade.userId !== userId || trade.status !== 'OPEN') continue;
+    const liveItem = livePriceMap.get(trade.symbol);
+    if (!liveItem || liveItem.ltp <= 0) continue;
+    const ltp = liveItem.ltp;
+
+    const wasTargetCrossedAtOpen =
+      trade.direction === 'BUY'
+        ? trade.openedLtp >= trade.targetPrice
+        : trade.openedLtp <= trade.targetPrice;
+    const wasSlCrossedAtOpen =
+      trade.direction === 'BUY'
+        ? trade.openedLtp <= trade.stopLoss
+        : trade.openedLtp >= trade.stopLoss;
+    const priceMovedSinceOpen = Math.abs(ltp - trade.openedLtp) > 0.0001;
+
+    if ((!wasTargetCrossedAtOpen && !wasSlCrossedAtOpen) || priceMovedSinceOpen) {
+      const targetHit =
+        trade.direction === 'BUY' ? ltp >= trade.targetPrice : ltp <= trade.targetPrice;
+      const slHit =
+        trade.direction === 'BUY' ? ltp <= trade.stopLoss : ltp >= trade.stopLoss;
+
+      if (targetHit || slHit) {
+        const nowIso = new Date().toISOString();
+        const { pnl, pnlPct } = computeTradePnl(
+          trade.direction,
+          trade.entryPrice,
+          ltp,
+          trade.qty
+        );
+        trade.status = targetHit ? 'TARGET_HIT' : 'SL_HIT';
+        trade.exitPrice = Number(ltp.toFixed(2));
+        trade.realizedPnl = pnl;
+        trade.realizedPnlPct = pnlPct;
+        trade.closedAt = nowIso;
+        trade.closedAtIST = formatShortTimeIST(nowIso);
+        changed = true;
+        autoResolved.push(decoratePaperTrade(trade, livePriceMap));
+      }
+    }
+  }
+
+  if (changed) {
+    writeStore(store);
+  }
+
+  const userTrades = store.paperTrades.filter((t) => t.userId === userId);
+  const openTrades = userTrades
+    .filter((t) => t.status === 'OPEN')
+    .map((t) => decoratePaperTrade(t, livePriceMap));
+  const closedTrades = userTrades
+    .filter((t) => t.status !== 'OPEN')
+    .map((t) => decoratePaperTrade(t, livePriceMap));
+
+  const usedMargin = Number(
+    openTrades.reduce((acc, t) => acc + t.investedValue, 0).toFixed(2)
+  );
+  const realizedPnl = Number(
+    closedTrades.reduce((acc, t) => acc + (t.realizedPnl ?? 0), 0).toFixed(2)
+  );
+  const unrealizedPnl = Number(
+    openTrades.reduce((acc, t) => acc + t.unrealizedPnl, 0).toFixed(2)
+  );
+  const availableBalance = Number(
+    (account.startingCapital + realizedPnl - usedMargin).toFixed(2)
+  );
+  const totalEquity = Number(
+    (account.startingCapital + realizedPnl + unrealizedPnl).toFixed(2)
+  );
+  const wins = closedTrades.filter((t) => (t.realizedPnl ?? 0) > 0).length;
+  const losses = closedTrades.filter((t) => (t.realizedPnl ?? 0) <= 0).length;
+  const winRatePct =
+    closedTrades.length > 0
+      ? Number(((wins / closedTrades.length) * 100).toFixed(1))
+      : null;
+
+  return {
+    account: {
+      startingCapital: account.startingCapital,
+      availableBalance,
+      usedMargin,
+      realizedPnl,
+      unrealizedPnl,
+      totalEquity,
+      openCount: openTrades.length,
+      closedCount: closedTrades.length,
+      wins,
+      losses,
+      winRatePct,
+    },
+    openTrades,
+    closedTrades,
+    autoResolved,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
@@ -1070,11 +1506,19 @@ async function startServer() {
       return;
     }
     const token = createAuthToken(user);
+    setSessionCookie(req, res, token);
     res.json({ token, user: sanitizeUser(user) });
   });
 
+  app.post('/api/auth/logout', (req, res) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
-    res.json({ user: sanitizeUser(req.authUser!) });
+    const token = createAuthToken(req.authUser!);
+    setSessionCookie(req, res, token);
+    res.json({ token, user: sanitizeUser(req.authUser!) });
   });
 
   app.patch('/api/auth/preferences', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1096,10 +1540,14 @@ async function startServer() {
     try {
       const market = await getFreshMarketAnalysis(false, cachedNews.length === 0);
       if (!cachedBrief && !researchInFlight && Date.now() >= geminiCooldownUntil) {
-        void runBackgroundResearchPipeline(false, false);
+        await runBackgroundResearchPipeline(false, false);
       }
+      const filtered = buildQualityFilteredMarketView(market);
       const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, market.quotes);
-      const signalTrackRecord = syncSignalTrackRecord(market);
+      const signalTrackRecord = syncSignalTrackRecord({
+        ...market,
+        intradaySignals: filtered.intradaySignals,
+      });
 
       res.json({
         generatedAt: market.generatedAt,
@@ -1110,7 +1558,9 @@ async function startServer() {
         indices: market.indices || [],
         marketNews: cachedNews,
         quotes: market.quotes,
-        intradaySignals: market.intradaySignals,
+        intradaySignals: filtered.intradaySignals,
+        rejectedSetups: filtered.rejectedSetups,
+        committeeSummary: filtered.committeeSummary,
         longTermPicks: market.longTermPicks,
         morningBrief: cachedBrief,
         briefError: cachedBriefError,
@@ -1126,8 +1576,12 @@ async function startServer() {
   app.get('/api/market/ticks', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const market = await getFreshMarketAnalysis(false, false);
+      const filtered = buildQualityFilteredMarketView(market);
       const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, market.quotes);
-      const signalTrackRecord = syncSignalTrackRecord(market);
+      const signalTrackRecord = syncSignalTrackRecord({
+        ...market,
+        intradaySignals: filtered.intradaySignals,
+      });
       res.json({
         generatedAt: market.generatedAt,
         dataSource: market.dataSource,
@@ -1137,7 +1591,9 @@ async function startServer() {
         indices: market.indices || [],
         marketNews: cachedNews,
         quotes: market.quotes,
-        intradaySignals: market.intradaySignals,
+        intradaySignals: filtered.intradaySignals,
+        rejectedSetups: filtered.rejectedSetups,
+        committeeSummary: filtered.committeeSummary,
         morningBrief: cachedBrief,
         briefError: cachedBriefError,
         researchRunning: Boolean(researchInFlight),
@@ -1199,8 +1655,12 @@ async function startServer() {
     try {
       await runBackgroundResearchPipeline(true, true);
       const market = await getFreshMarketAnalysis(false, false);
+      const filtered = buildQualityFilteredMarketView(market);
       const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, market.quotes);
-      const signalTrackRecord = syncSignalTrackRecord(market);
+      const signalTrackRecord = syncSignalTrackRecord({
+        ...market,
+        intradaySignals: filtered.intradaySignals,
+      });
       res.json({
         generatedAt: market.generatedAt,
         dataSource: market.dataSource,
@@ -1210,7 +1670,9 @@ async function startServer() {
         indices: market.indices || [],
         marketNews: cachedNews,
         quotes: market.quotes,
-        intradaySignals: market.intradaySignals,
+        intradaySignals: filtered.intradaySignals,
+        rejectedSetups: filtered.rejectedSetups,
+        committeeSummary: filtered.committeeSummary,
         longTermPicks: market.longTermPicks,
         morningBrief: cachedBrief,
         briefError: cachedBriefError,
@@ -1225,9 +1687,14 @@ async function startServer() {
 
   app.post('/api/market/refresh-opportunities', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const market = await getFreshMarketAnalysis(true, false);
+      await runBackgroundResearchPipeline(true, true);
+      const market = await getFreshMarketAnalysis(false, false);
+      const filtered = buildQualityFilteredMarketView(market);
       const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, market.quotes);
-      const signalTrackRecord = syncSignalTrackRecord(market);
+      const signalTrackRecord = syncSignalTrackRecord({
+        ...market,
+        intradaySignals: filtered.intradaySignals,
+      });
       res.json({
         generatedAt: market.generatedAt,
         dataSource: market.dataSource,
@@ -1237,7 +1704,9 @@ async function startServer() {
         indices: market.indices || [],
         marketNews: cachedNews,
         quotes: market.quotes,
-        intradaySignals: market.intradaySignals,
+        intradaySignals: filtered.intradaySignals,
+        rejectedSetups: filtered.rejectedSetups,
+        committeeSummary: filtered.committeeSummary,
         longTermPicks: market.longTermPicks,
         morningBrief: cachedBrief,
         briefError: cachedBriefError,
@@ -1531,6 +2000,266 @@ async function startServer() {
     }
     writeStore(store);
     res.json({ ok: true });
+  });
+
+  // Paper Trading Routes (user-scoped, server-authoritative market pricing)
+  app.get('/api/paper-trading', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const livePriceMap = await ensurePaperMarketCaches();
+      const portfolio = buildPaperPortfolioForUser(req.authUser!.id, livePriceMap);
+      res.json(portfolio);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load paper trading portfolio',
+      });
+    }
+  });
+
+  app.post('/api/paper-trading/orders', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+      const direction = req.body?.direction === 'SELL' ? 'SELL' : 'BUY';
+      const qtyRaw = Number(req.body?.qty ?? 0);
+      const qty = Math.floor(qtyRaw);
+      const entryMode: PaperEntryMode =
+        req.body?.entryMode === 'SIGNAL_ENTRY' ? 'SIGNAL_ENTRY' : 'LIVE';
+      const targetMode: PaperTargetMode =
+        req.body?.targetMode === 'TARGET_2'
+          ? 'TARGET_2'
+          : req.body?.targetMode === 'CUSTOM'
+          ? 'CUSTOM'
+          : 'TARGET_1';
+
+      if (!symbol) {
+        res.status(400).json({ error: 'Select a valid stock or index symbol' });
+        return;
+      }
+      if (!Number.isFinite(qtyRaw) || qty < 1 || qty > 100000) {
+        res.status(400).json({ error: 'Quantity must be a whole number between 1 and 1,00,000' });
+        return;
+      }
+
+      const livePriceMap = await ensurePaperMarketCaches();
+      const instrument = livePriceMap.get(symbol);
+      if (!instrument || instrument.ltp <= 0) {
+        res.status(404).json({ error: `Live market quote unavailable for ${symbol}` });
+        return;
+      }
+
+      // Evaluate any existing open positions before checking available margin
+      const preCheck = buildPaperPortfolioForUser(req.authUser!.id, livePriceMap);
+      const signalRef = instrument.signal;
+
+      const entryPrice =
+        entryMode === 'SIGNAL_ENTRY' && signalRef && signalRef.entryPrice > 0
+          ? Number(signalRef.entryPrice.toFixed(2))
+          : Number(instrument.ltp.toFixed(2));
+
+      const defaultT1 =
+        signalRef && signalRef.direction === direction && signalRef.targetPrice1 > 0
+          ? signalRef.targetPrice1
+          : Number((direction === 'BUY' ? entryPrice * 1.015 : entryPrice * 0.985).toFixed(2));
+      const defaultT2 =
+        signalRef && signalRef.direction === direction && signalRef.targetPrice2 > 0
+          ? signalRef.targetPrice2
+          : Number((direction === 'BUY' ? entryPrice * 1.025 : entryPrice * 0.975).toFixed(2));
+      const defaultSl =
+        signalRef && signalRef.direction === direction && signalRef.stopLoss > 0
+          ? signalRef.stopLoss
+          : Number((direction === 'BUY' ? entryPrice * 0.99 : entryPrice * 1.01).toFixed(2));
+
+      let targetPrice =
+        targetMode === 'TARGET_2'
+          ? defaultT2
+          : targetMode === 'CUSTOM' && Number(req.body?.customTargetPrice) > 0
+          ? Number(Number(req.body.customTargetPrice).toFixed(2))
+          : defaultT1;
+
+      let stopLoss =
+        Number(req.body?.stopLoss) > 0
+          ? Number(Number(req.body.stopLoss).toFixed(2))
+          : defaultSl;
+
+      if (direction === 'BUY') {
+        if (targetPrice <= entryPrice) {
+          res.status(400).json({
+            error: `For BUY trades, Target (₹${targetPrice}) must be above Entry (₹${entryPrice})`,
+          });
+          return;
+        }
+        if (stopLoss >= entryPrice || stopLoss <= 0) {
+          res.status(400).json({
+            error: `For BUY trades, Stop Loss (₹${stopLoss}) must be below Entry (₹${entryPrice})`,
+          });
+          return;
+        }
+      } else {
+        if (targetPrice >= entryPrice || targetPrice <= 0) {
+          res.status(400).json({
+            error: `For SELL trades, Target (₹${targetPrice}) must be below Entry (₹${entryPrice})`,
+          });
+          return;
+        }
+        if (stopLoss <= entryPrice) {
+          res.status(400).json({
+            error: `For SELL trades, Stop Loss (₹${stopLoss}) must be above Entry (₹${entryPrice})`,
+          });
+          return;
+        }
+      }
+
+      const requiredMargin = Number((entryPrice * qty).toFixed(2));
+      if (requiredMargin > preCheck.account.availableBalance) {
+        const maxQty = Math.floor(preCheck.account.availableBalance / Math.max(entryPrice, 0.01));
+        res.status(400).json({
+          error: `Insufficient virtual balance (need ₹${requiredMargin.toLocaleString('en-IN')}, available ₹${preCheck.account.availableBalance.toLocaleString('en-IN')}). Max qty: ${maxQty}.`,
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const record: PaperTradeRecord = {
+        id: `pt_${crypto.randomBytes(5).toString('hex')}`,
+        userId: req.authUser!.id,
+        segment:
+          req.body?.segment === 'INDEX' || instrument.segment === 'INDEX'
+            ? 'INDEX'
+            : 'STOCK',
+        symbol: instrument.symbol,
+        name: instrument.name,
+        direction,
+        qty,
+        entryMode,
+        entryPrice,
+        openedLtp: Number(instrument.ltp.toFixed(2)),
+        targetMode,
+        targetPrice,
+        targetPrice1: Number(defaultT1.toFixed(2)),
+        targetPrice2: Number(defaultT2.toFixed(2)),
+        stopLoss,
+        status: 'OPEN',
+        exitPrice: null,
+        realizedPnl: null,
+        realizedPnlPct: null,
+        signalTimeIST: signalRef?.signalTimeIST,
+        openedAt: nowIso,
+        openedAtIST: formatShortTimeIST(nowIso),
+        closedAt: null,
+        closedAtIST: null,
+      };
+
+      const store = readStore();
+      store.paperTrades.unshift(record);
+      // Cap stored history per user at 200 entries
+      const otherUsers = store.paperTrades.filter((t) => t.userId !== req.authUser!.id);
+      const thisUser = store.paperTrades
+        .filter((t) => t.userId === req.authUser!.id)
+        .slice(0, 200);
+      store.paperTrades = [...thisUser, ...otherUsers];
+      writeStore(store);
+
+      const portfolio = buildPaperPortfolioForUser(req.authUser!.id, livePriceMap);
+      res.status(201).json({
+        trade: decoratePaperTrade(record, livePriceMap),
+        portfolio,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to place paper order',
+      });
+    }
+  });
+
+  app.post('/api/paper-trading/orders/:id/close', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const livePriceMap = await ensurePaperMarketCaches();
+      const store = readStore();
+      const idx = store.paperTrades.findIndex(
+        (t) => t.id === req.params.id && t.userId === req.authUser!.id
+      );
+      if (idx === -1) {
+        res.status(404).json({ error: 'Paper trade not found' });
+        return;
+      }
+      const trade = store.paperTrades[idx];
+      if (trade.status !== 'OPEN') {
+        const portfolio = buildPaperPortfolioForUser(req.authUser!.id, livePriceMap);
+        res.json({ trade: decoratePaperTrade(trade, livePriceMap), portfolio });
+        return;
+      }
+
+      const liveLtp = livePriceMap.get(trade.symbol)?.ltp || trade.entryPrice;
+      const exitPrice = Number(liveLtp.toFixed(2));
+      const { pnl, pnlPct } = computeTradePnl(
+        trade.direction,
+        trade.entryPrice,
+        exitPrice,
+        trade.qty
+      );
+      const nowIso = new Date().toISOString();
+
+      trade.status = 'CLOSED_MANUAL';
+      trade.exitPrice = exitPrice;
+      trade.realizedPnl = pnl;
+      trade.realizedPnlPct = pnlPct;
+      trade.closedAt = nowIso;
+      trade.closedAtIST = formatShortTimeIST(nowIso);
+      writeStore(store);
+
+      const portfolio = buildPaperPortfolioForUser(req.authUser!.id, livePriceMap);
+      res.json({
+        trade: decoratePaperTrade(trade, livePriceMap),
+        portfolio,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to close paper trade',
+      });
+    }
+  });
+
+  app.post('/api/paper-trading/reset', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const requestedCapital = Number(req.body?.startingCapital ?? DEFAULT_PAPER_CAPITAL);
+      const clearTrades = req.body?.clearTrades !== false;
+      if (
+        !Number.isFinite(requestedCapital) ||
+        requestedCapital < 50000 ||
+        requestedCapital > 10000000
+      ) {
+        res.status(400).json({
+          error: 'Virtual capital must be between ₹50,000 and ₹1,00,00,000',
+        });
+        return;
+      }
+
+      const store = readStore();
+      const nowIso = new Date().toISOString();
+      const accIdx = store.paperAccounts.findIndex((a) => a.userId === req.authUser!.id);
+      if (accIdx === -1) {
+        store.paperAccounts.push({
+          userId: req.authUser!.id,
+          startingCapital: Math.round(requestedCapital),
+          updatedAt: nowIso,
+        });
+      } else {
+        store.paperAccounts[accIdx].startingCapital = Math.round(requestedCapital);
+        store.paperAccounts[accIdx].updatedAt = nowIso;
+      }
+
+      if (clearTrades) {
+        store.paperTrades = store.paperTrades.filter((t) => t.userId !== req.authUser!.id);
+      }
+      writeStore(store);
+
+      const livePriceMap = await ensurePaperMarketCaches();
+      const portfolio = buildPaperPortfolioForUser(req.authUser!.id, livePriceMap);
+      res.json({ portfolio });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to reset paper trading account',
+      });
+    }
   });
 
   // Admin Console Routes (strictly requireAdmin)

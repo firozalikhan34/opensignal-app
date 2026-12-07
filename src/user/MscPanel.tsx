@@ -196,7 +196,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
   const activeSignal =
     filteredSignals.find((s) => s.symbol === selectedSymbol) ||
     filteredSignals[0] ||
-    data?.signals[0] ||
+    data?.signals?.[0] ||
     null;
 
   const quoteMap = useMemo(() => {

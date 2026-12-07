@@ -3,11 +3,13 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   BellPlus,
+  Calendar,
   CheckCircle2,
   Clock,
   Download,
   Search,
   Target,
+  X,
   XCircle,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
@@ -19,6 +21,22 @@ interface TargetHitsPanelProps {
   onCreateAlert: (symbol: string) => void;
 }
 
+function getIstDateOffset(daysAgo = 0): string {
+  const d = new Date(Date.now() - daysAgo * 24 * 60 * 60 * 1000);
+  return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}
+
+function formatDateLabel(dateStr: string): string {
+  const parsed = new Date(`${dateStr}T00:00:00+05:30`);
+  if (Number.isNaN(parsed.getTime())) return dateStr;
+  return parsed.toLocaleDateString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
 export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
   trackRecord,
   quotes = [],
@@ -27,6 +45,9 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
   const [outcomeMode, setOutcomeMode] = useState<'TARGET_ONLY' | 'ALL'>('TARGET_ONLY');
   const [sourceFilter, setSourceFilter] = useState<'ALL' | 'LIVE' | 'VERIFIED_5D'>('ALL');
   const [directionFilter, setDirectionFilter] = useState<'ALL' | 'BUY' | 'SELL'>('ALL');
+  const [datePreset, setDatePreset] = useState<string>('ALL');
+  const [fromDate, setFromDate] = useState<string>('');
+  const [toDate, setToDate] = useState<string>('');
   const [query, setQuery] = useState('');
 
   const quoteBySymbol = useMemo(() => {
@@ -57,9 +78,85 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
     return all;
   }, [trackRecord]);
 
+  const availableDates = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of combinedRows) {
+      const d = (r.dateIST || '').slice(0, 10);
+      if (d) counts.set(d, (counts.get(d) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[0].localeCompare(a[0]))
+      .map(([date, count]) => ({ date, count }));
+  }, [combinedRows]);
+
+  const handleDatePresetChange = (val: string) => {
+    setDatePreset(val);
+    if (val === 'ALL') {
+      setFromDate('');
+      setToDate('');
+    } else if (val === 'TODAY') {
+      const t = getIstDateOffset(0);
+      setFromDate(t);
+      setToDate(t);
+    } else if (val === 'YESTERDAY') {
+      const y = getIstDateOffset(1);
+      setFromDate(y);
+      setToDate(y);
+    } else if (val === 'LAST_3D') {
+      setFromDate(getIstDateOffset(2));
+      setToDate(getIstDateOffset(0));
+    } else if (val === 'LAST_7D') {
+      setFromDate(getIstDateOffset(6));
+      setToDate(getIstDateOffset(0));
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+      setFromDate(val);
+      setToDate(val);
+    }
+  };
+
+  const handleFromDateChange = (val: string) => {
+    setFromDate(val);
+    setDatePreset(val || toDate ? 'CUSTOM' : 'ALL');
+  };
+
+  const handleToDateChange = (val: string) => {
+    setToDate(val);
+    setDatePreset(fromDate || val ? 'CUSTOM' : 'ALL');
+  };
+
+  const clearDateFilter = () => {
+    setDatePreset('ALL');
+    setFromDate('');
+    setToDate('');
+  };
+
+  const hasDateFilter = Boolean(fromDate || toDate || datePreset !== 'ALL');
+
+  const activeDateLabel = useMemo(() => {
+    if (!hasDateFilter) return 'All Dates';
+    if (fromDate && toDate) {
+      if (fromDate === toDate) return formatDateLabel(fromDate);
+      return `${formatDateLabel(fromDate)} to ${formatDateLabel(toDate)}`;
+    }
+    if (fromDate) return `From ${formatDateLabel(fromDate)}`;
+    if (toDate) return `Up to ${formatDateLabel(toDate)}`;
+    return 'All Dates';
+  }, [hasDateFilter, fromDate, toDate]);
+
+  const dateFilteredRows = useMemo(() => {
+    if (!fromDate && !toDate) return combinedRows;
+    return combinedRows.filter((row) => {
+      const d = (row.dateIST || '').slice(0, 10);
+      if (!d) return false;
+      if (fromDate && d < fromDate) return false;
+      if (toDate && d > toDate) return false;
+      return true;
+    });
+  }, [combinedRows, fromDate, toDate]);
+
   const metrics = useMemo(() => {
-    const targetRows = combinedRows.filter((r) => r.status === 'TARGET_HIT');
-    const resolvedRows = combinedRows.filter((r) => r.status !== 'OPEN');
+    const targetRows = dateFilteredRows.filter((r) => r.status === 'TARGET_HIT');
+    const resolvedRows = dateFilteredRows.filter((r) => r.status !== 'OPEN');
     const liveTargetHits = targetRows.filter((r) => r.source === 'LIVE').length;
     const verifiedTargetHits = targetRows.filter((r) => r.source === 'VERIFIED_5D').length;
     const t1Hits = targetRows.filter((r) => !r.hitLevel || r.hitLevel === 'TARGET_1').length;
@@ -98,11 +195,11 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
       netR,
       avgGainPct,
     };
-  }, [combinedRows]);
+  }, [dateFilteredRows]);
 
   const filteredRows = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return combinedRows.filter((row) => {
+    return dateFilteredRows.filter((row) => {
       if (outcomeMode === 'TARGET_ONLY' && row.status !== 'TARGET_HIT') {
         return false;
       }
@@ -118,7 +215,7 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
       }
       return true;
     });
-  }, [combinedRows, outcomeMode, sourceFilter, directionFilter, query]);
+  }, [dateFilteredRows, outcomeMode, sourceFilter, directionFilter, query]);
 
   const handleExportExcel = () => {
     if (filteredRows.length === 0) return;
@@ -186,6 +283,7 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
 
     const summaryData = [
       { Metric: 'Exported At (IST)', Value: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) },
+      { Metric: 'Date Filter (IST)', Value: activeDateLabel },
       { Metric: 'Outcome Filter', Value: outcomeMode === 'TARGET_ONLY' ? 'Target Hits Only' : 'All Outcomes' },
       { Metric: 'Source Filter', Value: sourceFilter === 'ALL' ? 'All Sources' : sourceFilter === 'LIVE' ? 'Live Published' : '5D NSE Verified' },
       { Metric: 'Side Filter', Value: directionFilter },
@@ -250,7 +348,7 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
-              All Outcomes ({combinedRows.length})
+              All Outcomes ({dateFilteredRows.length})
             </button>
           </div>
         </div>
@@ -373,20 +471,95 @@ export const TargetHitsPanel: React.FC<TargetHitsPanelProps> = ({
           </div>
         </div>
 
+        {/* Date Filter Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400">
+              <Calendar className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
+              <span>Date (IST):</span>
+            </span>
+
+            <select
+              aria-label="Date preset or trading day"
+              value={datePreset}
+              onChange={(e) => handleDatePresetChange(e.target.value)}
+              className="px-3 py-1.5 text-xs font-medium bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600 cursor-pointer"
+            >
+              <option value="ALL">All Dates ({combinedRows.length})</option>
+              <option value="TODAY">Today ({formatDateLabel(getIstDateOffset(0))})</option>
+              <option value="YESTERDAY">Yesterday ({formatDateLabel(getIstDateOffset(1))})</option>
+              <option value="LAST_3D">Last 3 Days</option>
+              <option value="LAST_7D">Last 7 Days</option>
+              {datePreset === 'CUSTOM' && <option value="CUSTOM">Custom Range</option>}
+              {availableDates.length > 0 && (
+                <optgroup label="Available Trading Days">
+                  {availableDates.map((d) => (
+                    <option key={d.date} value={d.date}>
+                      {formatDateLabel(d.date)} ({d.count})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                <span>From</span>
+                <input
+                  type="date"
+                  aria-label="From date"
+                  value={fromDate}
+                  max={toDate || undefined}
+                  onChange={(e) => handleFromDateChange(e.target.value)}
+                  className="px-2.5 py-1.5 text-xs font-mono tabular-nums bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600 dark:[color-scheme:dark]"
+                />
+              </label>
+
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                <span>To</span>
+                <input
+                  type="date"
+                  aria-label="To date"
+                  value={toDate}
+                  min={fromDate || undefined}
+                  onChange={(e) => handleToDateChange(e.target.value)}
+                  className="px-2.5 py-1.5 text-xs font-mono tabular-nums bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600 dark:[color-scheme:dark]"
+                />
+              </label>
+
+              {hasDateFilter && (
+                <button
+                  type="button"
+                  onClick={clearDateFilter}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                  <span>Clear Date</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+            Showing {filteredRows.length} of {dateFilteredRows.length} signals ({activeDateLabel})
+          </div>
+        </div>
+
         {filteredRows.length === 0 ? (
           <div className="py-10 text-center text-sm text-slate-500 dark:text-slate-400 border-t border-slate-100 dark:border-slate-800">
-            No matching signal records for the current filter selection. Switch to{' '}
+            No matching signal records for the current filter selection.{' '}
             <button
               type="button"
               onClick={() => {
                 setOutcomeMode('ALL');
                 setSourceFilter('ALL');
                 setDirectionFilter('ALL');
+                clearDateFilter();
                 setQuery('');
               }}
               className="font-semibold text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
             >
-              All Outcomes
+              Reset All Filters
             </button>{' '}
             to inspect open and resolved signals.
           </div>

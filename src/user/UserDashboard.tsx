@@ -6,9 +6,13 @@ import {
   BarChart3,
   Bell,
   BellPlus,
+  Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   ExternalLink,
+  Filter,
   Layers,
   LineChart,
   Minus,
@@ -18,6 +22,7 @@ import {
   Target,
   TrendingDown,
   TrendingUp,
+  Wallet,
   X,
   XCircle,
 } from 'lucide-react';
@@ -25,6 +30,7 @@ import { PriceChart } from '../components/PriceChart';
 import { RiskCalculator } from '../components/RiskCalculator';
 import { ThemeToggle } from '../components/ThemeToggle';
 import { apiRequest, getAuthToken } from '../lib/api';
+import { getIndianMarketWeekendStatus } from '../lib/marketHours';
 import { sendTradePushNotification } from '../lib/notifications';
 import { useTheme } from '../lib/theme';
 import type {
@@ -39,6 +45,7 @@ import { IndicesPanel } from './IndicesPanel';
 import { LongTermPanel } from './LongTermPanel';
 import { MarketWatchPanel } from './MarketWatchPanel';
 import { MscPanel } from './MscPanel';
+import { PaperTradingPanel } from './PaperTradingPanel';
 import { TargetHitsPanel } from './TargetHitsPanel';
 
 interface UserDashboardProps {
@@ -48,7 +55,7 @@ interface UserDashboardProps {
   onUserUpdate: (user: AuthUser) => void;
 }
 
-type UserTab = 'intraday' | 'indices' | 'msc' | 'longterm' | 'targets' | 'alerts' | 'market';
+type UserTab = 'intraday' | 'indices' | 'msc' | 'paper' | 'longterm' | 'targets' | 'alerts' | 'market';
 
 export const UserDashboard: React.FC<UserDashboardProps> = ({
   user,
@@ -64,6 +71,10 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const [indexQuotes, setIndexQuotes] = useState<IndexMarketQuote[]>([]);
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
   const [alertPreselect, setAlertPreselect] = useState<string | null>(null);
+  const [paperPreselect, setPaperPreselect] = useState<{
+    symbol: string;
+    segment: 'STOCK' | 'INDEX';
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshingOpps, setRefreshingOpps] = useState(false);
@@ -71,6 +82,9 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [directionFilter, setDirectionFilter] = useState<'ALL' | 'BUY' | 'SELL'>('ALL');
   const [alertToasts, setAlertToasts] = useState<UserAlert[]>([]);
+  const [weekendBannerDismissed, setWeekendBannerDismissed] = useState(false);
+  const [showRejectedLog, setShowRejectedLog] = useState(true);
+  const marketWeekendStatus = getIndianMarketWeekendStatus();
 
   const handleIncomingTriggered = useCallback(
     (triggered: UserAlert[]) => {
@@ -91,6 +105,9 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const loadDashboard = useCallback(async () => {
     try {
       const res = await apiRequest<DashboardPayload>('/api/market/dashboard');
+      if (!res || !Array.isArray(res.intradaySignals) || !Array.isArray(res.quotes)) {
+        throw new Error('Market feed returned an incomplete payload. Please retry.');
+      }
       setData(res);
       setError(null);
       if (res.intradaySignals.length > 0) {
@@ -100,7 +117,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
             : res.intradaySignals[0].symbol
         );
       }
-      handleIncomingTriggered(res.newlyTriggered);
+      handleIncomingTriggered(res.newlyTriggered || []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load market data');
     } finally {
@@ -128,6 +145,8 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
             | 'marketNews'
             | 'quotes'
             | 'intradaySignals'
+            | 'rejectedSetups'
+            | 'committeeSummary'
             | 'morningBrief'
             | 'briefError'
             | 'researchRunning'
@@ -139,8 +158,8 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
           prev
             ? {
                 ...prev,
-                generatedAt: ticks.generatedAt,
-                dataSource: ticks.dataSource,
+                generatedAt: ticks.generatedAt || prev.generatedAt,
+                dataSource: ticks.dataSource || prev.dataSource,
                 vixRegime: ticks.vixRegime ?? prev.vixRegime,
                 sectorRotation: ticks.sectorRotation?.length
                   ? ticks.sectorRotation
@@ -148,16 +167,22 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                 signalTrackRecord: ticks.signalTrackRecord ?? prev.signalTrackRecord,
                 indices: ticks.indices?.length ? ticks.indices : prev.indices,
                 marketNews: ticks.marketNews?.length ? ticks.marketNews : prev.marketNews,
-                quotes: ticks.quotes,
-                intradaySignals: ticks.intradaySignals,
+                quotes: Array.isArray(ticks.quotes) ? ticks.quotes : prev.quotes,
+                intradaySignals: Array.isArray(ticks.intradaySignals)
+                  ? ticks.intradaySignals
+                  : prev.intradaySignals,
+                rejectedSetups: Array.isArray(ticks.rejectedSetups)
+                  ? ticks.rejectedSetups
+                  : prev.rejectedSetups,
+                committeeSummary: ticks.committeeSummary ?? prev.committeeSummary,
                 morningBrief: ticks.morningBrief ?? prev.morningBrief,
-                briefError: ticks.briefError,
-                researchRunning: ticks.researchRunning,
-                alerts: ticks.alerts,
+                briefError: ticks.briefError ?? prev.briefError,
+                researchRunning: ticks.researchRunning ?? prev.researchRunning,
+                alerts: Array.isArray(ticks.alerts) ? ticks.alerts : prev.alerts,
               }
             : prev
         );
-        handleIncomingTriggered(ticks.newlyTriggered);
+        handleIncomingTriggered(ticks.newlyTriggered || []);
       } catch {
         // Keep prior state during transient polling hiccup
       }
@@ -168,7 +193,6 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   // Real-time 1-second SSE stream for Nifty 50, Sensex, Bank Nifty & live ticker strip
   useEffect(() => {
     const token = getAuthToken();
-    if (!token) return;
 
     let cancelled = false;
     let controller: AbortController | null = null;
@@ -179,7 +203,8 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       controller = new AbortController();
       try {
         const res = await fetch('/api/market/stream', {
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: 'include',
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
           signal: controller.signal,
         });
         if (!res.ok || !res.body) {
@@ -225,7 +250,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   generatedAt: tick.generatedAt || prev.generatedAt,
                   dataSource: tick.dataSource || prev.dataSource,
                   indices: tick.indices?.length ? tick.indices : prev.indices,
-                  quotes: prev.quotes.map((q) => {
+                  quotes: (prev.quotes || []).map((q) => {
                     const t = tickMap.get(q.symbol);
                     return t
                       ? {
@@ -239,7 +264,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                         }
                       : q;
                   }),
-                  intradaySignals: prev.intradaySignals.map((sig) => {
+                  intradaySignals: (prev.intradaySignals || []).map((sig) => {
                     const t = tickMap.get(sig.symbol);
                     return t ? { ...sig, ltp: t.ltp } : sig;
                   }),
@@ -275,8 +300,11 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       const res = await apiRequest<DashboardPayload>('/api/market/refresh-research', {
         method: 'POST',
       });
+      if (!res || !Array.isArray(res.intradaySignals)) {
+        throw new Error('Research refresh returned an incomplete response. Please retry.');
+      }
       setData(res);
-      handleIncomingTriggered(res.newlyTriggered);
+      handleIncomingTriggered(res.newlyTriggered || []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Research refresh failed');
     } finally {
@@ -294,23 +322,29 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       const res = await apiRequest<DashboardPayload>('/api/market/refresh-opportunities', {
         method: 'POST',
       });
+      if (!res || !Array.isArray(res.intradaySignals)) {
+        throw new Error('Market scan returned an incomplete response. Please retry.');
+      }
       setData(res);
-      const newOnes = res.intradaySignals.filter(
+      const nextSignals = res.intradaySignals || [];
+      const newOnes = nextSignals.filter(
         (s) => !prevKeys.has(`${s.symbol}:${s.direction}`)
       );
-      if (newOnes.length > 0) {
+      if (nextSignals.length === 0) {
+        setOppNotice('Stand aside: 0 setups met all A+ quality & AI committee gates');
+      } else if (newOnes.length > 0) {
         setSelectedSymbol(newOnes[0].symbol);
-        setOppNotice(`New setups found: ${newOnes.map((s) => s.symbol).join(', ')}`);
+        setOppNotice(`Approved A+ setups: ${newOnes.map((s) => s.symbol).join(', ')}`);
       } else if (
-        res.intradaySignals.length > 0 &&
-        (!selectedSymbol || !res.intradaySignals.some((s) => s.symbol === selectedSymbol))
+        !selectedSymbol ||
+        !nextSignals.some((s) => s.symbol === selectedSymbol)
       ) {
-        setSelectedSymbol(res.intradaySignals[0].symbol);
-        setOppNotice('Opportunities updated from live market scan');
+        setSelectedSymbol(nextSignals[0].symbol);
+        setOppNotice('Qualified setups updated from live market scan');
       } else {
-        setOppNotice('Scanned live market · top setups are up to date');
+        setOppNotice('Scanned live market · qualified setups are up to date');
       }
-      handleIncomingTriggered(res.newlyTriggered);
+      handleIncomingTriggered(res.newlyTriggered || []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to refresh intraday opportunities');
     } finally {
@@ -331,6 +365,11 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     setActiveTab('alerts');
   };
 
+  const openPaperTradeFor = (symbol: string, segment: 'STOCK' | 'INDEX') => {
+    setPaperPreselect({ symbol, segment });
+    setActiveTab('paper');
+  };
+
   const buyCount = (data?.intradaySignals || []).filter((s) => s.direction === 'BUY').length;
   const sellCount = (data?.intradaySignals || []).filter((s) => s.direction === 'SELL').length;
   const filteredSignals = (data?.intradaySignals || []).filter((s) =>
@@ -340,7 +379,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const activeSignal =
     filteredSignals.find((s) => s.symbol === selectedSymbol) ||
     filteredSignals[0] ||
-    data?.intradaySignals[0] ||
+    data?.intradaySignals?.[0] ||
     null;
 
   const brief = data?.morningBrief || null;
@@ -362,7 +401,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
             SignalDesk
           </button>
 
-          <nav className="hidden md:flex items-center gap-5 text-sm font-medium text-slate-600 dark:text-slate-400">
+          <nav className="hidden md:flex items-center gap-4 lg:gap-5 text-sm font-medium text-slate-600 dark:text-slate-400">
             <button
               type="button"
               onClick={() => setActiveTab('intraday')}
@@ -395,6 +434,17 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               }`}
             >
               MSC
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('paper')}
+              className={`hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'paper'
+                  ? 'text-slate-900 dark:text-slate-100 underline underline-offset-4'
+                  : ''
+              }`}
+            >
+              Paper Trade
             </button>
             <button
               type="button"
@@ -548,6 +598,36 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       )}
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+        {marketWeekendStatus.isWeekendClosed && !weekendBannerDismissed && (
+          <div
+            role="status"
+            className="flex items-start justify-between gap-3 px-4 py-3.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/80 rounded-xl text-amber-950 dark:text-amber-100"
+          >
+            <div className="flex items-start gap-3 min-w-0">
+              <Calendar className="w-4 h-4 text-amber-700 dark:text-amber-400 mt-0.5 shrink-0" />
+              <div className="space-y-0.5 text-xs sm:text-sm">
+                <div className="font-display font-semibold flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <span>{marketWeekendStatus.title}</span>
+                  <span className="font-mono text-[11px] font-medium text-amber-800 dark:text-amber-300 tabular-nums">
+                    ({marketWeekendStatus.istDateLabel} · {marketWeekendStatus.istTimeLabel} IST)
+                  </span>
+                </div>
+                <p className="text-xs text-amber-900/90 dark:text-amber-200/90 leading-relaxed">
+                  {marketWeekendStatus.message}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setWeekendBannerDismissed(true)}
+              aria-label="Dismiss market closed notice"
+              className="p-1 text-amber-700 dark:text-amber-400 hover:text-amber-950 dark:hover:text-amber-200 cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         {error && (
           <div className="px-4 py-3 text-sm text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-xl flex items-center justify-between gap-3">
             <span>{error}</span>
@@ -742,22 +822,30 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   </section>
                 )}
 
-                {/* High-Probability Intraday Signals Workbench (10+ BUY & 10+ SELL) */}
+                {/* High-Probability 1–3 A+ Qualified Intraday Gatekeeper Workbench */}
                 <section className="space-y-4">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
                       <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
-                        Top {data.intradaySignals.length} Intraday Opportunities Today ·{' '}
-                        <span className="font-mono text-base text-emerald-700 dark:text-emerald-400">
-                          {buyCount} BUY
-                        </span>{' '}
-                        &amp;{' '}
-                        <span className="font-mono text-base text-red-600 dark:text-red-400">
-                          {sellCount} SELL
-                        </span>
+                        Qualified Intraday Setups · Quality Over Quantity ·{' '}
+                        {(data.intradaySignals || []).length === 0 ? (
+                          <span className="font-mono text-base text-amber-700 dark:text-amber-400">
+                            0 Qualified · Stand Aside
+                          </span>
+                        ) : (
+                          <>
+                            <span className="font-mono text-base text-emerald-700 dark:text-emerald-400">
+                              {buyCount} BUY
+                            </span>{' '}
+                            &amp;{' '}
+                            <span className="font-mono text-base text-red-600 dark:text-red-400">
+                              {sellCount} SELL
+                            </span>
+                          </>
+                        )}
                       </h2>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Curated by Python multi-factor scoring (EMA, VWAP, RSI, MACD, Volume Surge, ATR) · Advisory only
+                        2-Stage Gatekeeper: Quantitative Quality Gates → AI Risk Committee (AI-Determined Qualification) · Advisory only
                         {oppNotice && (
                           <span className="font-medium text-blue-700 dark:text-blue-400"> · {oppNotice}</span>
                         )}
@@ -774,228 +862,397 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                         <RefreshCw
                           className={`w-3.5 h-3.5 ${refreshingOpps ? 'animate-spin' : ''}`}
                         />
-                        <span>{refreshingOpps ? 'Scanning...' : 'Refresh Opportunities'}</span>
+                        <span>{refreshingOpps ? 'Scanning...' : 'Rescan Quality Setups'}</span>
                       </button>
 
-                      <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg">
-                        {([
-                          { key: 'ALL', label: `All Setups (${data.intradaySignals.length})` },
-                          { key: 'BUY', label: `BUY Only (${buyCount})` },
-                          { key: 'SELL', label: `SELL Only (${sellCount})` },
-                        ] as const).map((item) => (
-                          <button
-                            key={item.key}
-                            type="button"
-                            onClick={() => setDirectionFilter(item.key)}
-                            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                              directionFilter === item.key
-                                ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
-                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                            }`}
-                          >
-                            {item.label}
-                          </button>
-                        ))}
-                      </div>
+                      {(data.intradaySignals || []).length > 0 && (
+                        <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg">
+                          {([
+                            { key: 'ALL', label: `All (${(data.intradaySignals || []).length})` },
+                            { key: 'BUY', label: `BUY (${buyCount})` },
+                            { key: 'SELL', label: `SELL (${sellCount})` },
+                          ] as const).map((item) => (
+                            <button
+                              key={item.key}
+                              type="button"
+                              onClick={() => setDirectionFilter(item.key)}
+                              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                                directionFilter === item.key
+                                  ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                              }`}
+                            >
+                              {item.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                    {/* Signal Selector List */}
-                    <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden lg:max-h-[840px] lg:overflow-y-auto">
-                      {filteredSignals.length === 0 ? (
-                        <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
-                          No setups match the selected filter today.
+                  {/* AI & Quant Committee Funnel Summary Bar */}
+                  {data.committeeSummary && (
+                    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex items-start sm:items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300">
+                        {data.committeeSummary.standAside ? (
+                          <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+                        ) : (
+                          <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5 sm:mt-0" />
+                        )}
+                        <div>
+                          <span className="font-semibold text-slate-900 dark:text-slate-100">
+                            {data.committeeSummary.mode === 'AI_AND_QUANT'
+                              ? 'AI + Quant Committee: '
+                              : 'Quant Gatekeeper: '}
+                          </span>
+                          <span>{data.committeeSummary.verdict}</span>
                         </div>
-                      ) : (
-                        filteredSignals.map((sig) => {
-                          const isSelected = activeSignal?.symbol === sig.symbol;
-                          const isBuy = sig.direction === 'BUY';
-                          return (
-                            <button
-                              key={sig.symbol}
-                              type="button"
-                              onClick={() => setSelectedSymbol(sig.symbol)}
-                              className={`w-full text-left p-4 sm:p-5 transition-colors cursor-pointer block ${
-                                isSelected
-                                  ? 'bg-slate-50 dark:bg-slate-800/80'
-                                  : 'hover:bg-slate-50/60 dark:hover:bg-slate-800/40'
-                              }`}
-                            >
-                              <div className="flex items-start justify-between gap-3">
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-2">
-                                    <span
-                                      className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono font-semibold rounded border ${
-                                        isBuy
-                                          ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/80'
-                                          : 'bg-red-50 dark:bg-red-950/60 text-red-800 dark:text-red-300 border-red-200 dark:border-red-800/80'
-                                      }`}
-                                    >
-                                      {isBuy ? (
-                                        <ArrowUpRight className="w-3 h-3" />
-                                      ) : (
-                                        <ArrowDownRight className="w-3 h-3" />
-                                      )}
-                                      {sig.direction}
-                                    </span>
-                                    <span className="font-display text-base font-bold text-slate-900 dark:text-slate-100">
-                                      {sig.symbol}
-                                    </span>
-                                    {isSelected && (
-                                      <span className="text-[11px] font-medium text-blue-700 dark:text-blue-400">
-                                        Viewing
-                                      </span>
-                                    )}
-                                  </div>
-                                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 truncate">
-                                    {sig.name} · {sig.sector}
-                                  </p>
-                                </div>
-
-                                <div className="text-right shrink-0">
-                                  <div className="text-sm font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
-                                    ₹{sig.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                                  </div>
-                                  <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                                    R:R {sig.riskRewardRatio}
-                                  </div>
-                                </div>
-                              </div>
-
-                              <div className="grid grid-cols-3 gap-2 mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs font-mono tabular-nums">
-                                <div>
-                                  <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
-                                    Entry
-                                  </span>
-                                  <span className="font-semibold text-slate-900 dark:text-slate-100">
-                                    ₹{sig.entryPrice.toFixed(2)}
-                                  </span>
-                                </div>
-                                <div>
-                                  <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
-                                    Target 1
-                                  </span>
-                                  <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                                    ₹{sig.targetPrice1.toFixed(2)}
-                                  </span>
-                                </div>
-                                <div>
-                                  <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
-                                    Stop Loss
-                                  </span>
-                                  <span className="font-semibold text-red-600 dark:text-red-400">
-                                    ₹{sig.stopLoss.toFixed(2)}
-                                  </span>
-                                </div>
-                              </div>
-
-                              <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                                <span>
-                                  MTF {sig.mtf ? `${sig.mtf.alignedCount}/3` : '—'} · Win{' '}
-                                  {sig.backtest ? `${sig.backtest.winRatePct.toFixed(0)}%` : '—'} · PCR{' '}
-                                  {sig.optionStructure ? sig.optionStructure.pcr.toFixed(2) : '—'}
-                                </span>
-                                <span className="inline-flex items-center gap-2">
-                                  {sig.signalTimeIST && (
-                                    <span className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
-                                      <Clock className="w-3 h-3 shrink-0" />
-                                      {sig.signalTimeIST}
-                                    </span>
-                                  )}
-                                  {brief?.signalInsights?.[sig.symbol]?.eventRisk &&
-                                    brief.signalInsights[sig.symbol].eventRisk !== 'LOW' && (
-                                      <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-semibold">
-                                        <ShieldAlert className="w-3 h-3 shrink-0" />
-                                        {brief.signalInsights[sig.symbol].eventRisk?.replace('_', ' ')}
-                                      </span>
-                                    )}
-                                </span>
-                              </div>
-                            </button>
-                          );
-                        })
-                      )}
+                      </div>
+                      <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 shrink-0 whitespace-nowrap">
+                        Scanned {data.committeeSummary.totalScanned} · Shortlisted{' '}
+                        {data.committeeSummary.shortlistedCount} ·{' '}
+                        {data.committeeSummary.mode === 'AI_AND_QUANT' ? 'AI Approved' : 'Quant Qualified'}{' '}
+                        <span className="font-semibold text-slate-900 dark:text-slate-100">
+                          {data.committeeSummary.approvedCount}
+                        </span>
+                      </div>
                     </div>
+                  )}
 
-                    {/* Active Signal Deep-Dive Workbench */}
-                    {activeSignal && (
-                      <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-6">
-                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
-                          <div>
-                            <div className="flex flex-wrap items-center gap-2.5">
-                              <span
-                                className={`inline-flex items-center gap-1 px-2.5 py-0.5 text-xs font-mono font-semibold rounded border ${
-                                  activeSignal.direction === 'BUY'
-                                    ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/80'
-                                    : 'bg-red-50 dark:bg-red-950/60 text-red-800 dark:text-red-300 border-red-200 dark:border-red-800/80'
+                  {(data.intradaySignals || []).length === 0 ? (
+                    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div className="space-y-1.5 max-w-2xl">
+                        <div className="flex items-center gap-2 text-amber-700 dark:text-amber-400 text-xs font-mono font-semibold uppercase tracking-wide">
+                          <ShieldAlert className="w-4 h-4 shrink-0" />
+                          <span>Capital Protection Mode · Stand Aside</span>
+                        </div>
+                        <h3 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100">
+                          0 Qualified A+ Intraday Setups Today
+                        </h3>
+                        <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                          No Nifty 50 / Bank Nifty equities passed all 6 quantitative quality gates and AI risk committee verification. Skipping low-conviction choppy sessions protects capital.
+                        </p>
+                        {brief?.volatilityWarning && (
+                          <p className="text-xs text-amber-700 dark:text-amber-300 pt-1">
+                            Volatility Note: {brief.volatilityWarning}
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleRefreshOpportunities}
+                        disabled={refreshingOpps}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 rounded-lg transition-colors cursor-pointer whitespace-nowrap self-start sm:self-center shrink-0"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${refreshingOpps ? 'animate-spin' : ''}`}
+                        />
+                        <span>{refreshingOpps ? 'Rescanning...' : 'Rescan Market Gates'}</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                      {/* Signal Selector List */}
+                      <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden lg:max-h-[840px] lg:overflow-y-auto">
+                        {filteredSignals.length === 0 ? (
+                          <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+                            No qualified setups match the selected direction filter.
+                          </div>
+                        ) : (
+                          filteredSignals.map((sig) => {
+                            const isSelected = activeSignal?.symbol === sig.symbol;
+                            const isBuy = sig.direction === 'BUY';
+                            const gradeLabel =
+                              sig.aiGrade === 'A+'
+                                ? 'A+ Sniper'
+                                : sig.aiGrade === 'A'
+                                ? 'A Qualified'
+                                : 'Quant Gate';
+                            return (
+                              <button
+                                key={sig.symbol}
+                                type="button"
+                                onClick={() => setSelectedSymbol(sig.symbol)}
+                                className={`w-full text-left p-4 sm:p-5 transition-colors cursor-pointer block ${
+                                  isSelected
+                                    ? 'bg-slate-50 dark:bg-slate-800/80'
+                                    : 'hover:bg-slate-50/60 dark:hover:bg-slate-800/40'
                                 }`}
                               >
-                                {activeSignal.direction === 'BUY' ? (
-                                  <ArrowUpRight className="w-3.5 h-3.5" />
-                                ) : (
-                                  <ArrowDownRight className="w-3.5 h-3.5" />
-                                )}
-                                {activeSignal.direction} SIGNAL
-                              </span>
-                              <h3 className="font-display text-xl font-bold text-slate-900 dark:text-slate-100">
-                                {activeSignal.symbol} · {activeSignal.name}
-                              </h3>
+                                <div className="flex items-start justify-between gap-3">
+                                  <div className="min-w-0">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono font-semibold rounded border ${
+                                          isBuy
+                                            ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/80'
+                                            : 'bg-red-50 dark:bg-red-950/60 text-red-800 dark:text-red-300 border-red-200 dark:border-red-800/80'
+                                        }`}
+                                      >
+                                        {isBuy ? (
+                                          <ArrowUpRight className="w-3 h-3" />
+                                        ) : (
+                                          <ArrowDownRight className="w-3 h-3" />
+                                        )}
+                                        {sig.direction}
+                                      </span>
+                                      <span className="font-display text-base font-bold text-slate-900 dark:text-slate-100">
+                                        {sig.symbol}
+                                      </span>
+                                      <span
+                                        className={`text-[11px] font-mono font-semibold ${
+                                          sig.aiGrade === 'A+'
+                                            ? 'text-emerald-700 dark:text-emerald-400'
+                                            : sig.aiGrade === 'A'
+                                            ? 'text-blue-700 dark:text-blue-400'
+                                            : 'text-slate-600 dark:text-slate-300'
+                                        }`}
+                                      >
+                                        · {gradeLabel}
+                                      </span>
+                                      {isSelected && (
+                                        <span className="text-[11px] font-medium text-blue-700 dark:text-blue-400">
+                                          · Viewing
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 truncate">
+                                      {sig.name} · {sig.sector}
+                                    </p>
+                                  </div>
+
+                                  <div className="text-right shrink-0">
+                                    <div className="text-sm font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                                      ₹{sig.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                                    </div>
+                                    <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                                      R:R {sig.riskRewardRatio}
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="grid grid-cols-3 gap-2 mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs font-mono tabular-nums">
+                                  <div>
+                                    <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
+                                      Entry
+                                    </span>
+                                    <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                      ₹{sig.entryPrice.toFixed(2)}
+                                    </span>
+                                  </div>
+                                  <div>
+                                    <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
+                                      Target 1
+                                    </span>
+                                    <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                      ₹{sig.targetPrice1.toFixed(2)}
+                                    </span>
+                                  </div>
+                                  <div>
+                                    <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
+                                      Stop Loss
+                                    </span>
+                                    <span className="font-semibold text-red-600 dark:text-red-400">
+                                      ₹{sig.stopLoss.toFixed(2)}
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                                  <span>
+                                    Gates {sig.gatesPassed ?? (sig.qualityGates?.filter((g) => g.passed).length ?? 0)}/6 · MTF{' '}
+                                    {sig.mtf ? `${sig.mtf.alignedCount}/3` : '—'} · Win{' '}
+                                    {sig.backtest ? `${sig.backtest.winRatePct.toFixed(0)}%` : '—'}
+                                  </span>
+                                  <span className="inline-flex items-center gap-2">
+                                    {sig.signalTimeIST && (
+                                      <span className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                                        <Clock className="w-3 h-3 shrink-0" />
+                                        {sig.signalTimeIST}
+                                      </span>
+                                    )}
+                                    {brief?.signalInsights?.[sig.symbol]?.eventRisk &&
+                                      brief.signalInsights[sig.symbol].eventRisk !== 'LOW' && (
+                                        <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-semibold">
+                                          <ShieldAlert className="w-3 h-3 shrink-0" />
+                                          {brief.signalInsights[sig.symbol].eventRisk?.replace('_', ' ')}
+                                        </span>
+                                      )}
+                                  </span>
+                                </div>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+
+                      {/* Active Signal Deep-Dive Workbench */}
+                      {activeSignal && (
+                        <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-6">
+                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+                            <div>
+                              <div className="flex flex-wrap items-center gap-2.5">
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 text-xs font-mono font-semibold rounded border ${
+                                    activeSignal.direction === 'BUY'
+                                      ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/80'
+                                      : 'bg-red-50 dark:bg-red-950/60 text-red-800 dark:text-red-300 border-red-200 dark:border-red-800/80'
+                                  }`}
+                                >
+                                  {activeSignal.direction === 'BUY' ? (
+                                    <ArrowUpRight className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <ArrowDownRight className="w-3.5 h-3.5" />
+                                  )}
+                                  {activeSignal.direction} SIGNAL
+                                </span>
+                                <h3 className="font-display text-xl font-bold text-slate-900 dark:text-slate-100">
+                                  {activeSignal.symbol} · {activeSignal.name}
+                                </h3>
+                                <span
+                                  className={`px-2 py-0.5 text-[11px] font-mono font-semibold rounded border ${
+                                    activeSignal.aiGrade === 'A+'
+                                      ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/80'
+                                      : activeSignal.aiGrade === 'A'
+                                      ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border-blue-200 dark:border-blue-800/80'
+                                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                                  }`}
+                                >
+                                  {activeSignal.aiGrade === 'A+'
+                                    ? 'A+ SNIPER'
+                                    : activeSignal.aiGrade === 'A'
+                                    ? 'A QUALIFIED'
+                                    : 'QUANT SHORTLIST'}
+                                </span>
+                              </div>
+                              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 font-mono tabular-nums">
+                                {activeSignal.sector} · RSI(14) {activeSignal.rsi14} · VWAP ₹
+                                {activeSignal.vwap.toFixed(2)} · Vol {activeSignal.volSurge}x · Gates{' '}
+                                {activeSignal.gatesPassed ?? (activeSignal.qualityGates?.filter((g) => g.passed).length ?? 0)}/6
+                                {activeSignal.signalTimeIST ? ` · Generated ${activeSignal.signalTimeIST}` : ''}
+                              </p>
                             </div>
-                            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 font-mono tabular-nums">
-                              {activeSignal.sector} · RSI(14) {activeSignal.rsi14} · VWAP ₹
-                              {activeSignal.vwap.toFixed(2)} · Vol {activeSignal.volSurge}x ·{' '}
-                              {activeSignal.conviction} Conviction
-                              {activeSignal.signalTimeIST ? ` · Generated ${activeSignal.signalTimeIST}` : ''}
-                            </p>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => openPaperTradeFor(activeSignal.symbol, 'STOCK')}
+                                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                              >
+                                <Wallet className="w-3.5 h-3.5" />
+                                <span>Paper Trade</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openAlertSetupFor(activeSignal.symbol)}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                              >
+                                <BellPlus className="w-3.5 h-3.5" />
+                                <span>Set Alert</span>
+                              </button>
+                            </div>
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={() => openAlertSetupFor(activeSignal.symbol)}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                          >
-                            <BellPlus className="w-3.5 h-3.5" />
-                            <span>Set Alert</span>
-                          </button>
-                        </div>
+                          {/* Key Trade Levels */}
+                          <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+                            <div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">Live Price</div>
+                              <div className="text-base font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                                ₹{activeSignal.ltp.toFixed(2)}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">Entry Level</div>
+                              <div className="text-base font-mono font-bold tabular-nums text-blue-700 dark:text-blue-400">
+                                ₹{activeSignal.entryPrice.toFixed(2)}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">Target 1</div>
+                              <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                                ₹{activeSignal.targetPrice1.toFixed(2)}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">Target 2</div>
+                              <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                                ₹{activeSignal.targetPrice2.toFixed(2)}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">Stop Loss</div>
+                              <div className="text-base font-mono font-bold tabular-nums text-red-600 dark:text-red-400">
+                                ₹{activeSignal.stopLoss.toFixed(2)}
+                              </div>
+                            </div>
+                          </div>
 
-                        {/* Key Trade Levels */}
-                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
-                          <div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400">Live Price</div>
-                            <div className="text-base font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
-                              ₹{activeSignal.ltp.toFixed(2)}
-                            </div>
-                          </div>
-                          <div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400">Entry Level</div>
-                            <div className="text-base font-mono font-bold tabular-nums text-blue-700 dark:text-blue-400">
-                              ₹{activeSignal.entryPrice.toFixed(2)}
-                            </div>
-                          </div>
-                          <div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400">Target 1</div>
-                            <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
-                              ₹{activeSignal.targetPrice1.toFixed(2)}
-                            </div>
-                          </div>
-                          <div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400">Target 2</div>
-                            <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
-                              ₹{activeSignal.targetPrice2.toFixed(2)}
-                            </div>
-                          </div>
-                          <div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400">Stop Loss</div>
-                            <div className="text-base font-mono font-bold tabular-nums text-red-600 dark:text-red-400">
-                              ₹{activeSignal.stopLoss.toFixed(2)}
-                            </div>
-                          </div>
-                        </div>
+                          {/* AI Committee Thesis & 6-Point Quality Gate Checklist */}
+                          {(activeSignal.aiThesis ||
+                            activeSignal.invalidationRule ||
+                            (activeSignal.qualityGates && activeSignal.qualityGates.length > 0)) && (
+                            <div className="space-y-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+                              {(activeSignal.aiThesis || activeSignal.invalidationRule) && (
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                  {activeSignal.aiThesis && (
+                                    <div className="space-y-1">
+                                      <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                                        AI Committee Thesis
+                                      </div>
+                                      <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                                        {activeSignal.aiThesis}
+                                      </p>
+                                    </div>
+                                  )}
+                                  {activeSignal.invalidationRule && (
+                                    <div className="space-y-1 md:border-l md:border-slate-100 dark:md:border-slate-800 md:pl-4">
+                                      <div className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                        Early Invalidation Rule
+                                      </div>
+                                      <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                                        {activeSignal.invalidationRule}
+                                      </p>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
 
-                        {/* Intraday Chart */}
-                        <PriceChart signal={activeSignal} />
+                              {activeSignal.qualityGates && activeSignal.qualityGates.length > 0 && (
+                                <div className="space-y-2">
+                                  <div className="flex items-center justify-between text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                                    <span>6-Point Quality Gate Checklist</span>
+                                    <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                                      {activeSignal.gatesPassed ??
+                                        activeSignal.qualityGates.filter((g) => g.passed).length}
+                                      /{activeSignal.qualityGates.length} Passed
+                                    </span>
+                                  </div>
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-4 gap-y-2.5 pt-1">
+                                    {activeSignal.qualityGates.map((gate) => (
+                                      <div key={gate.key} className="flex items-start gap-2 text-xs">
+                                        {gate.passed ? (
+                                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                                        ) : (
+                                          <XCircle className="w-3.5 h-3.5 text-red-500 dark:text-red-400 shrink-0 mt-0.5" />
+                                        )}
+                                        <div className="min-w-0">
+                                          <div className="font-medium text-slate-800 dark:text-slate-200 leading-tight">
+                                            {gate.label}
+                                          </div>
+                                          <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
+                                            {gate.detail}
+                                          </div>
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Intraday Chart */}
+                          <PriceChart signal={activeSignal} />
 
                         {/* 4-Factor Quantitative Confirmation */}
                         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 pt-4 border-t border-slate-100 dark:border-slate-800">
@@ -1165,6 +1422,107 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                       </div>
                     )}
                   </div>
+                  )}
+
+                  {/* Rejected & Filtered Setups Log */}
+                  {(data.rejectedSetups || []).length > 0 && (
+                    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                      <div className="px-4 sm:px-5 py-3 flex items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Filter className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
+                          <div className="min-w-0">
+                            <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                              AI &amp; Quantitative Rejection Log ({data.rejectedSetups!.length})
+                            </h3>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                              Why scanned stocks were disqualified instead of issued as bulk signals
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowRejectedLog((v) => !v)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <span>{showRejectedLog ? 'Hide Log' : 'Show Log'}</span>
+                          {showRejectedLog ? (
+                            <ChevronUp className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+
+                      {showRejectedLog && (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left border-collapse text-xs">
+                            <thead>
+                              <tr className="border-b border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-800/40">
+                                <th className="py-2.5 px-4 font-medium">Stock</th>
+                                <th className="py-2.5 px-3 font-medium">Bias</th>
+                                <th className="py-2.5 px-3 font-medium text-right">LTP</th>
+                                <th className="py-2.5 px-3 font-medium text-right">Score</th>
+                                <th className="py-2.5 px-3 font-medium text-right">Gates</th>
+                                <th className="py-2.5 px-3 font-medium">Filtered By</th>
+                                <th className="py-2.5 px-4 font-medium">Disqualification Reason</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                              {data.rejectedSetups!.map((item) => (
+                                <tr
+                                  key={`${item.symbol}-${item.stage}`}
+                                  className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30"
+                                >
+                                  <td className="py-2.5 px-4 whitespace-nowrap">
+                                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                                      {item.symbol}
+                                    </div>
+                                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                      {item.sector}
+                                    </div>
+                                  </td>
+                                  <td className="py-2.5 px-3 whitespace-nowrap font-mono font-semibold">
+                                    <span
+                                      className={
+                                        item.direction === 'BUY'
+                                          ? 'text-emerald-700 dark:text-emerald-400'
+                                          : 'text-red-600 dark:text-red-400'
+                                      }
+                                    >
+                                      {item.direction}
+                                    </span>
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                                    ₹{item.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                                    {item.score.toFixed(1)}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                                    {item.gatesPassed}/6
+                                  </td>
+                                  <td className="py-2.5 px-3 whitespace-nowrap">
+                                    <span
+                                      className={`inline-block px-2 py-0.5 text-[11px] font-mono font-semibold rounded border ${
+                                        item.stage === 'AI_COMMITTEE'
+                                          ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800/80'
+                                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                                      }`}
+                                    >
+                                      {item.stage === 'AI_COMMITTEE' ? 'AI Committee' : 'Quant Gate'}
+                                    </span>
+                                  </td>
+                                  <td className="py-2.5 px-4 text-slate-600 dark:text-slate-400 min-w-[240px]">
+                                    {item.reason}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </section>
 
                 {/* Morning Research Brief Summary (below Top Intraday Opportunities) */}
@@ -1518,6 +1876,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               <IndicesPanel
                 liveIndices={data.indices}
                 onCreateAlert={openAlertSetupFor}
+                onPaperTrade={(sym) => openPaperTradeFor(sym, 'INDEX')}
                 onQuotesLoaded={setIndexQuotes}
               />
             )}
@@ -1529,9 +1888,19 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               />
             )}
 
+            {activeTab === 'paper' && (
+              <PaperTradingPanel
+                intradaySignals={data.intradaySignals || []}
+                quotes={data.quotes || []}
+                liveIndices={data.indices || []}
+                preselectedSetup={paperPreselect}
+                onClearPreselect={() => setPaperPreselect(null)}
+              />
+            )}
+
             {activeTab === 'longterm' && (
               <LongTermPanel
-                picks={data.longTermPicks}
+                picks={data.longTermPicks || []}
                 morningBrief={brief}
                 onCreateAlert={openAlertSetupFor}
               />
@@ -1540,15 +1909,15 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
             {activeTab === 'targets' && (
               <TargetHitsPanel
                 trackRecord={data.signalTrackRecord}
-                quotes={data.quotes}
+                quotes={data.quotes || []}
                 onCreateAlert={openAlertSetupFor}
               />
             )}
 
             {activeTab === 'alerts' && (
               <AlertsPanel
-                alerts={data.alerts}
-                quotes={[...data.quotes, ...mscQuotes, ...indexQuotes]}
+                alerts={data.alerts || []}
+                quotes={[...(data.quotes || []), ...mscQuotes, ...indexQuotes]}
                 pushEnabled={user.pushEnabled}
                 preselectedSymbol={alertPreselect}
                 onAlertsChanged={(nextAlerts) =>
@@ -1560,7 +1929,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
 
             {activeTab === 'market' && (
               <MarketWatchPanel
-                quotes={data.quotes}
+                quotes={data.quotes || []}
                 dataSource={data.dataSource}
                 onCreateAlert={openAlertSetupFor}
               />
@@ -1572,7 +1941,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       {/* Mobile Bottom Navigation (keeps combined sticky height <= 15% of viewport) */}
       <nav
         aria-label="Mobile Navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-7"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-8"
       >
         <button
           type="button"
@@ -1609,6 +1978,18 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
         >
           <Layers className="w-4 h-4" />
           <span>MSC</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('paper')}
+          className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer ${
+            activeTab === 'paper'
+              ? 'text-blue-700 dark:text-blue-400'
+              : 'text-slate-500 dark:text-slate-400'
+          }`}
+        >
+          <Wallet className="w-4 h-4" />
+          <span>Paper</span>
         </button>
         <button
           type="button"

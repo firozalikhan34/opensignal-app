@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { ArrowRight, Lock, ShieldCheck, TrendingUp } from 'lucide-react';
+import { ArrowRight, Calendar, Lock, ShieldCheck, TrendingUp } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api';
+import { getIndianMarketWeekendStatus } from '../lib/marketHours';
 import type { AuthUser } from '../types';
 import { ThemeToggle } from './ThemeToggle';
 
@@ -15,6 +16,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   onAuthenticated,
   onNavigate,
 }) => {
+  const marketWeekendStatus = getIndianMarketWeekendStatus();
   const [email, setEmail] = useState(
     isAdminRoute ? 'admin@signaldesk.in' : 'trader@signaldesk.in'
   );
@@ -103,6 +105,22 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   ? 'Configure Upstox v2 and Angel One SmartAPI credentials, onboard traders, and oversee the background Python & Gemini research pipeline.'
                   : 'Every morning, SignalDesk distills live market quotes, Python technical indicators, and Gemini news intelligence into 3–5 actionable setups with entry, target, and stop-loss levels.'}
               </p>
+              {marketWeekendStatus.isWeekendClosed && (
+                <div
+                  role="status"
+                  className="flex items-start gap-2.5 px-3.5 py-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/80 rounded-lg text-xs text-amber-950 dark:text-amber-100"
+                >
+                  <Calendar className="w-4 h-4 text-amber-700 dark:text-amber-400 mt-0.5 shrink-0" />
+                  <div>
+                    <div className="font-semibold">
+                      {marketWeekendStatus.title} ({marketWeekendStatus.istDateLabel})
+                    </div>
+                    <p className="text-amber-900/90 dark:text-amber-200/90 mt-0.5 leading-relaxed">
+                      {marketWeekendStatus.message}
+                    </p>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="border-t border-slate-200 dark:border-slate-800 pt-5 space-y-3">

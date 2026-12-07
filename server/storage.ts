@@ -93,6 +93,19 @@ export interface MorningBrief {
   generatedAt: string;
   engineStatus: 'gemini_live' | 'python_technical_only';
   engineNote?: string;
+  committeeVerdict?: string;
+  standAside?: boolean;
+  approvedSetups?: Array<{
+    symbol: string;
+    grade: 'A+' | 'A';
+    thesis: string;
+    invalidationRule: string;
+  }>;
+  rejectedByAi?: Array<{
+    symbol: string;
+    direction: 'BUY' | 'SELL';
+    reason: string;
+  }>;
 }
 
 export interface SignalOutcomeRecord {
@@ -121,7 +134,7 @@ export interface SignalOutcomeRecord {
   source?: 'LIVE' | 'VERIFIED_5D';
 }
 
-export type SignalScope = 'intraday' | 'msc' | 'indices';
+export type SignalScope = 'intraday' | 'intraday_aplus' | 'msc' | 'indices';
 
 export interface LockedSignalRecord {
   id: string;
@@ -140,12 +153,52 @@ export interface LockedSignalRecord {
   signalTimeIST: string;
 }
 
+export type PaperTradeSegment = 'STOCK' | 'INDEX';
+export type PaperTargetMode = 'TARGET_1' | 'TARGET_2' | 'CUSTOM';
+export type PaperEntryMode = 'LIVE' | 'SIGNAL_ENTRY';
+export type PaperTradeStatus = 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'CLOSED_MANUAL';
+
+export interface PaperAccountRecord {
+  userId: string;
+  startingCapital: number;
+  updatedAt: string;
+}
+
+export interface PaperTradeRecord {
+  id: string;
+  userId: string;
+  segment: PaperTradeSegment;
+  symbol: string;
+  name: string;
+  direction: 'BUY' | 'SELL';
+  qty: number;
+  entryMode: PaperEntryMode;
+  entryPrice: number;
+  openedLtp: number;
+  targetMode: PaperTargetMode;
+  targetPrice: number;
+  targetPrice1: number;
+  targetPrice2: number;
+  stopLoss: number;
+  status: PaperTradeStatus;
+  exitPrice: number | null;
+  realizedPnl: number | null;
+  realizedPnlPct: number | null;
+  signalTimeIST?: string;
+  openedAt: string;
+  openedAtIST: string;
+  closedAt: string | null;
+  closedAtIST: string | null;
+}
+
 export interface StoreData {
   users: UserRecord[];
   brokers: BrokerConfigs;
   alerts: UserAlertRecord[];
   signalHistory: SignalOutcomeRecord[];
   lockedSignals: LockedSignalRecord[];
+  paperAccounts: PaperAccountRecord[];
+  paperTrades: PaperTradeRecord[];
   researchLog: Array<{
     id: string;
     timestamp: string;
@@ -258,6 +311,8 @@ function createInitialStore(): StoreData {
     ],
     signalHistory: [],
     lockedSignals: [],
+    paperAccounts: [],
+    paperTrades: [],
     researchLog: [],
   };
 }
@@ -282,6 +337,12 @@ export function readStore(): StoreData {
   }
   if (!Array.isArray(parsed.lockedSignals)) {
     parsed.lockedSignals = [];
+  }
+  if (!Array.isArray(parsed.paperAccounts)) {
+    parsed.paperAccounts = [];
+  }
+  if (!Array.isArray(parsed.paperTrades)) {
+    parsed.paperTrades = [];
   }
   if (parsed.brokers?.angelone) {
     parsed.brokers.angelone.mpin = parsed.brokers.angelone.mpin || '';

@@ -13,6 +13,7 @@ export async function apiRequest<T>(
   options: RequestInit = {}
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
+  headers.set('X-Requested-With', 'SignalDesk');
   if (memoryToken) {
     headers.set('Authorization', `Bearer ${memoryToken}`);
   }
@@ -22,12 +23,27 @@ export async function apiRequest<T>(
 
   const res = await fetch(url, {
     ...options,
+    credentials: 'include',
     headers,
   });
 
-  const data = await res.json().catch(() => ({}));
+  const rawText = await res.text();
+  let data: unknown = {};
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      if (res.ok) {
+        throw new Error('Server is restarting or returned an invalid response. Please retry.');
+      }
+    }
+  }
   if (!res.ok) {
-    throw new Error((data as { error?: string; message?: string }).error || (data as { message?: string }).message || `Request failed (${res.status})`);
+    const errObj = (data && typeof data === 'object' ? data : {}) as {
+      error?: string;
+      message?: string;
+    };
+    throw new Error(errObj.error || errObj.message || `Request failed (${res.status})`);
   }
   return data as T;
 }

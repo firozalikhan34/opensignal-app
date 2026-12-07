@@ -1574,9 +1574,17 @@ def analyze_stock(item, intraday_data, hourly_data, daily_data, vix_regime, brok
     vwap = compute_vwap(candles)
     bb_upper, bb_mid, bb_lower = compute_bollinger(closes, 20)
 
-    vols = [c["volume"] for c in candles[-21:-1] if c["volume"] > 0]
-    avg_vol = statistics.mean(vols) if vols else max(candles[-1]["volume"], 1)
-    vol_surge = round(candles[-1]["volume"] / avg_vol, 2) if avg_vol > 0 else 1.0
+    active_vol_idx = len(candles) - 1
+    if candles[active_vol_idx]["volume"] <= 0:
+        for idx in range(len(candles) - 2, max(-1, len(candles) - 6), -1):
+            if candles[idx]["volume"] > 0:
+                active_vol_idx = idx
+                break
+    latest_vol = candles[active_vol_idx]["volume"]
+    prior_start = max(0, active_vol_idx - 20)
+    vols = [c["volume"] for c in candles[prior_start:active_vol_idx] if c["volume"] > 0]
+    avg_vol = statistics.mean(vols) if vols else max(latest_vol, 1)
+    vol_surge = round(latest_vol / avg_vol, 2) if (avg_vol > 0 and latest_vol > 0) else 1.0
 
     day_high = broker_quote["high"] if broker_quote else max(c["high"] for c in candles[-18:])
     day_low = broker_quote["low"] if broker_quote else min(c["low"] for c in candles[-18:])
@@ -2021,93 +2029,160 @@ def handle_fetch_and_analyze(payload):
 
     sector_rotation.sort(key=lambda s: s["relativeStrength"], reverse=True)
 
-    # Apply sector relative strength alignment to both BUY and SELL setups
+    # Apply sector relative strength alignment & 6-point Institutional Quality Gates
+    def evaluate_quality_gates(setup):
+        direction = setup.get("direction", "BUY")
+        mtf_obj = setup.get("mtf") or {}
+        aligned = int(mtf_obj.get("alignedCount") or 0)
+        score = float(setup.get("score") or 0.0)
+        vol_surge = float(setup.get("volSurge") or 0.0)
+        sec_status = setup.get("sectorStatus") or "INLINE"
+        sec_rs = float(setup.get("sectorRelativeStrength") or 0.0)
+        bt = setup.get("backtest") or {}
+        bt_win = float(bt.get("winRatePct") or 0.0)
+        bt_avg_r = float(bt.get("avgReturnR") or 0.0)
+        opt = setup.get("optionStructure") or {}
+        cw = float(opt.get("callWall") or 0.0)
+        pw = float(opt.get("putWall") or 0.0)
+        entry = float(setup.get("entryPrice") or 0.0)
+        t1 = float(setup.get("targetPrice1") or 0.0)
+        sl = float(setup.get("stopLoss") or 0.0)
+        rr_val = abs(t1 - entry) / max(abs(entry - sl), 0.01)
+
+        g1_pass = aligned == 3
+        g2_pass = score >= 8.0
+        g3_pass = vol_surge >= 1.15
+        g4_pass = (
+            (direction == "BUY" and sec_status != "LAGGING" and sec_rs >= -0.05)
+            or (direction == "SELL" and sec_status != "LEADING" and sec_rs <= 0.05)
+        )
+        g5_pass = bt_win >= 52.0 and bt_avg_r > 0.0
+        oi_clear = (
+            (cw >= t1 * 0.994 or cw <= 0.0)
+            if direction == "BUY"
+            else (pw <= t1 * 1.006 or pw <= 0.0)
+        )
+        g6_pass = rr_val >= 1.5 and oi_clear
+
+        gates = [
+            {
+                "key": "mtf_aligned",
+                "label": "3/3 MTF Trend",
+                "passed": g1_pass,
+                "detail": f"{aligned}/3 TF ({mtf_obj.get('tf15m', '-')[:4]}/{mtf_obj.get('tf1h', '-')[:4]}/{mtf_obj.get('tf1d', '-')[:4]})",
+            },
+            {
+                "key": "momentum_score",
+                "label": "Quant Score ≥ 8.0",
+                "passed": g2_pass,
+                "detail": f"Score {score:.2f}",
+            },
+            {
+                "key": "volume_surge",
+                "label": "Volume ≥ 1.15x",
+                "passed": g3_pass,
+                "detail": f"{vol_surge:.2f}x 20-bar avg",
+            },
+            {
+                "key": "sector_aligned",
+                "label": "Sector Tailwind",
+                "passed": g4_pass,
+                "detail": f"{sec_status} ({sec_rs:+.2f}% vs NIFTY)",
+            },
+            {
+                "key": "backtest_edge",
+                "label": "Backtest Edge",
+                "passed": g5_pass,
+                "detail": f"{bt_win:.0f}% Win · {bt_avg_r:+.2f}R avg",
+            },
+            {
+                "key": "rr_oi_room",
+                "label": "OI Wall & R:R Room",
+                "passed": g6_pass,
+                "detail": (
+                    f"1:{rr_val:.1f} · Clear of {'CW' if direction == 'BUY' else 'PW'}"
+                    if oi_clear
+                    else f"Blocked by {'Call' if direction == 'BUY' else 'Put'} Wall ₹{int(cw if direction == 'BUY' else pw)}"
+                ),
+            },
+        ]
+        passed_count = sum(1 for g in gates if g["passed"])
+        setup["qualityGates"] = gates
+        setup["gatesPassed"] = passed_count
+        return gates, passed_count, (g2_pass and g6_pass and passed_count >= 4)
+
     for a in analyzed:
         sec_info = sector_lookup.get(a["sector"])
-        if sec_info:
-            for key in ("buySetup", "sellSetup"):
-                setup = a[key]
+        for key in ("buySetup", "sellSetup"):
+            setup = a[key]
+            if sec_info:
                 setup["sectorRelativeStrength"] = sec_info["relativeStrength"]
                 setup["sectorStatus"] = sec_info["status"]
                 if setup["direction"] == "BUY" and sec_info["status"] == "LEADING":
                     setup["score"] = round(setup["score"] + 1.1, 2)
                 elif setup["direction"] == "SELL" and sec_info["status"] == "LAGGING":
                     setup["score"] = round(setup["score"] + 1.1, 2)
+            evaluate_quality_gates(setup)
 
     quotes = [a["quote"] for a in analyzed]
     quotes_map = {q["symbol"]: q for q in quotes}
 
-    # Preserve any already-locked signals (symbol + direction) for today, then top up to 10 BUY + 10 SELL
+    # Preserve locked qualified setups for today, then pass all quantitative gate-passing candidates (no min/max cap) for AI Committee review
     analyzed_by_sym = {a["symbol"]: a for a in analyzed}
     locked_inputs = payload.get("lockedSignals") or []
-    selected_buys = []
-    selected_sells = []
-    used_buy_syms = set()
-    used_sell_syms = set()
+    shortlist_candidates = []
+    shortlisted_syms = set()
 
     for item in locked_inputs:
         sym = item.get("symbol")
         direction = item.get("direction")
         a = analyzed_by_sym.get(sym)
-        if not a or sym in used_buy_syms or sym in used_sell_syms:
+        if not a or sym in shortlisted_syms:
             continue
-        if direction == "BUY":
-            selected_buys.append(a["buySetup"])
-            used_buy_syms.add(sym)
-        elif direction == "SELL":
-            selected_sells.append(a["sellSetup"])
-            used_sell_syms.add(sym)
+        chosen = a["buySetup"] if direction == "BUY" else a["sellSetup"]
+        shortlist_candidates.append(chosen)
+        shortlisted_syms.add(sym)
 
-    primary_buys = sorted(
-        [a for a in analyzed if a["primaryDirection"] == "BUY"],
-        key=lambda x: x["buySetup"]["score"],
-        reverse=True,
-    )
-    primary_sells = sorted(
-        [a for a in analyzed if a["primaryDirection"] == "SELL"],
-        key=lambda x: x["sellSetup"]["score"],
+    ranked_primaries = sorted(
+        [a["buySetup"] if a["primaryDirection"] == "BUY" else a["sellSetup"] for a in analyzed],
+        key=lambda s: (int(s.get("gatesPassed") or 0), float(s.get("score") or 0.0)),
         reverse=True,
     )
 
-    for a in primary_buys:
-        if len(selected_buys) >= 10:
-            break
-        if a["symbol"] not in used_buy_syms and a["symbol"] not in used_sell_syms:
-            selected_buys.append(a["buySetup"])
-            used_buy_syms.add(a["symbol"])
+    for cand in ranked_primaries:
+        if cand["symbol"] in shortlisted_syms:
+            continue
+        gates = cand.get("qualityGates") or []
+        g_map = {g["key"]: g["passed"] for g in gates}
+        passed_cnt = int(cand.get("gatesPassed") or 0)
+        if passed_cnt >= 4 and g_map.get("momentum_score") and g_map.get("rr_oi_room"):
+            shortlist_candidates.append(cand)
+            shortlisted_syms.add(cand["symbol"])
 
-    for a in primary_sells:
-        if len(selected_sells) >= 10:
-            break
-        if a["symbol"] not in used_sell_syms and a["symbol"] not in used_buy_syms:
-            selected_sells.append(a["sellSetup"])
-            used_sell_syms.add(a["symbol"])
-
-    if len(selected_buys) < 10:
-        pool_for_buy = [
-            a["buySetup"]
-            for a in sorted(analyzed, key=lambda x: x["buySetup"]["score"], reverse=True)
-            if a["symbol"] not in used_buy_syms and a["symbol"] not in used_sell_syms
+    # Quantitative rejections log for complete transparency
+    quant_rejections = []
+    for cand in ranked_primaries:
+        if cand["symbol"] in shortlisted_syms:
+            continue
+        failed = [
+            f"{g['label']} ({g['detail']})"
+            for g in (cand.get("qualityGates") or [])
+            if not g.get("passed")
         ]
-        for cand in pool_for_buy:
-            if len(selected_buys) >= 10:
-                break
-            selected_buys.append(cand)
-            used_buy_syms.add(cand["symbol"])
+        quant_rejections.append({
+            "symbol": cand["symbol"],
+            "name": cand["name"],
+            "sector": cand["sector"],
+            "direction": cand["direction"],
+            "ltp": cand["ltp"],
+            "score": cand["score"],
+            "gatesPassed": int(cand.get("gatesPassed") or 0),
+            "stage": "QUANT_GATE",
+            "reason": " · ".join(failed[:3]) if failed else "Did not pass Stage-1 quality thresholds",
+        })
 
-    if len(selected_sells) < 10:
-        pool_for_sell = [
-            a["sellSetup"]
-            for a in sorted(analyzed, key=lambda x: x["sellSetup"]["score"], reverse=True)
-            if a["symbol"] not in used_sell_syms and a["symbol"] not in used_buy_syms
-        ]
-        for cand in pool_for_sell:
-            if len(selected_sells) >= 10:
-                break
-            selected_sells.append(cand)
-            used_sell_syms.add(cand["symbol"])
-
-    top_intraday = sorted(selected_buys + selected_sells, key=lambda x: x["score"], reverse=True)
+    # Stage-1 passes all qualified candidates directly to AI Committee without any hardcoded min/max count
+    top_intraday = shortlist_candidates
 
     # Select top 6 long-term accumulation candidates
     ranked_lt = sorted(analyzed, key=lambda x: x["longTerm"]["ltScore"], reverse=True)
@@ -2137,6 +2212,9 @@ def handle_fetch_and_analyze(payload):
         "marketNews": news_list,
         "quotes": quotes,
         "intradaySignals": top_intraday,
+        "shortlistCandidates": shortlist_candidates,
+        "quantRejections": quant_rejections[:12],
+        "totalScanned": len(analyzed),
         "longTermPicks": top_long_term,
         "verifiedHistory": verified_trades[:120],
         "openResolutions": open_resolutions,
