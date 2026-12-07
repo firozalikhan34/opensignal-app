@@ -134,7 +134,26 @@ export interface SignalOutcomeRecord {
   source?: 'LIVE' | 'VERIFIED_5D';
 }
 
-export type SignalScope = 'intraday' | 'intraday_aplus' | 'msc' | 'indices';
+export interface DeskCommitteeReview {
+  marketBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL_VOLATILE';
+  standAside: boolean;
+  committeeVerdict: string;
+  approvedSetups: Array<{
+    symbol: string;
+    grade: 'A+' | 'A';
+    thesis: string;
+    invalidationRule: string;
+  }>;
+  rejectedByAi: Array<{
+    symbol: string;
+    direction: 'BUY' | 'SELL';
+    reason: string;
+  }>;
+  generatedAt: string;
+  engineStatus: 'gemini_live' | 'python_technical_only';
+}
+
+export type SignalScope = 'intraday' | 'intraday_aplus' | 'msc' | 'msc_aplus' | 'indices' | 'indices_aplus';
 
 export interface LockedSignalRecord {
   id: string;

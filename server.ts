@@ -13,7 +13,10 @@ import {
   setSessionCookie,
   type AuthenticatedRequest,
 } from './server/auth.ts';
-import { generateMorningResearch } from './server/geminiResearch.ts';
+import {
+  generateDeskCommitteeReview,
+  generateMorningResearch,
+} from './server/geminiResearch.ts';
 import { runPythonEngine } from './server/pythonBridge.ts';
 import {
   hashPassword,
@@ -21,6 +24,7 @@ import {
   readStore,
   verifyPassword,
   writeStore,
+  type DeskCommitteeReview,
   type LockedSignalRecord,
   type MorningBrief,
   type PaperEntryMode,
@@ -217,18 +221,10 @@ interface MscAnalysisOutput {
       mscSegment?: string;
     }
   >;
-  signals: Array<
-    Record<string, unknown> & {
-      symbol: string;
-      name: string;
-      sector: string;
-      direction: 'BUY' | 'SELL';
-      ltp: number;
-      mscSegment?: string;
-      generatedAt?: string;
-      signalTimeIST?: string;
-    }
-  >;
+  signals: PythonSignalItem[];
+  shortlistCandidates?: PythonSignalItem[];
+  quantRejections?: QuantRejectionOutput[];
+  totalScanned?: number;
   error?: string;
 }
 
@@ -255,18 +251,10 @@ interface IndicesAnalysisOutput {
       indexSegment?: string;
     }
   >;
-  signals: Array<
-    Record<string, unknown> & {
-      symbol: string;
-      name: string;
-      sector: string;
-      direction: 'BUY' | 'SELL';
-      ltp: number;
-      indexSegment?: string;
-      generatedAt?: string;
-      signalTimeIST?: string;
-    }
-  >;
+  signals: PythonSignalItem[];
+  shortlistCandidates?: PythonSignalItem[];
+  quantRejections?: QuantRejectionOutput[];
+  totalScanned?: number;
   error?: string;
 }
 
@@ -279,6 +267,14 @@ let cachedBrief: MorningBrief | null = null;
 let cachedBriefError: string | null = null;
 let geminiCooldownUntil = 0;
 let researchInFlight: Promise<void> | null = null;
+
+let cachedMscBrief: DeskCommitteeReview | null = null;
+let cachedMscBriefError: string | null = null;
+let mscResearchInFlight: Promise<void> | null = null;
+
+let cachedIndicesBrief: DeskCommitteeReview | null = null;
+let cachedIndicesBriefError: string | null = null;
+let indicesResearchInFlight: Promise<void> | null = null;
 
 interface LiveTickerPayload {
   ok: boolean;
@@ -760,6 +756,124 @@ function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
   };
 }
 
+function buildDeskFilteredView(
+  scope: 'msc_aplus' | 'indices_aplus',
+  deskLabel: string,
+  output: {
+    quotes: unknown[];
+    signals: PythonSignalItem[];
+    shortlistCandidates?: PythonSignalItem[];
+    quantRejections?: QuantRejectionOutput[];
+    totalScanned?: number;
+  },
+  review: DeskCommitteeReview | null,
+  inFlight: boolean
+) {
+  const shortlist = output.shortlistCandidates || output.signals || [];
+  const quantRejects = output.quantRejections || [];
+  const totalScanned = output.totalScanned || output.quotes.length;
+
+  if (review && (review.engineStatus === 'gemini_live' || shortlist.length === 0)) {
+    const approvedMap = new Map(
+      (review.approvedSetups || []).map((a) => [a.symbol.toUpperCase(), a])
+    );
+    const aiRejectMap = new Map(
+      (review.rejectedByAi || []).map((r) => [r.symbol.toUpperCase(), r])
+    );
+
+    const approvedRaw = review.standAside
+      ? []
+      : shortlist
+          .filter((s) => approvedMap.has(s.symbol.toUpperCase()))
+          .map((s) => {
+            const info = approvedMap.get(s.symbol.toUpperCase())!;
+            return {
+              ...s,
+              aiGrade: info.grade,
+              aiThesis: info.thesis,
+              invalidationRule: info.invalidationRule,
+            };
+          });
+
+    const lockedApproved =
+      approvedRaw.length > 0 ? lockAndHydrateSignals(scope, approvedRaw) : [];
+
+    const aiRejections: QuantRejectionOutput[] = [];
+    for (const s of shortlist) {
+      if (approvedMap.has(s.symbol.toUpperCase()) && !review.standAside) continue;
+      const rInfo = aiRejectMap.get(s.symbol.toUpperCase());
+      aiRejections.push({
+        symbol: s.symbol,
+        name: s.name,
+        sector: s.sector,
+        direction: s.direction,
+        ltp: s.ltp,
+        score: Number(s.score || 0),
+        gatesPassed: Number(s.gatesPassed || 0),
+        stage: 'AI_COMMITTEE',
+        reason:
+          rInfo?.reason ||
+          (review.standAside
+            ? `AI Committee advised Stand Aside on ${deskLabel} for capital protection`
+            : 'Vetoed by AI Trade Committee after risk review'),
+      });
+    }
+
+    const rejectedSetups = [...aiRejections, ...quantRejects];
+    const verdict =
+      review.committeeVerdict ||
+      (lockedApproved.length > 0
+        ? `${lockedApproved.length} ${deskLabel} setup${
+            lockedApproved.length === 1 ? '' : 's'
+          } cleared quantitative gates and AI Risk Committee.`
+        : `Stand aside on ${deskLabel}: 0 setups cleared all institutional filters today.`);
+
+    return {
+      signals: lockedApproved,
+      rejectedSetups,
+      committeeSummary: {
+        mode: (review.engineStatus === 'gemini_live' ? 'AI_AND_QUANT' : 'QUANT_ONLY') as
+          | 'AI_AND_QUANT'
+          | 'QUANT_ONLY',
+        totalScanned,
+        shortlistedCount: shortlist.length,
+        approvedCount: lockedApproved.length,
+        standAside: lockedApproved.length === 0,
+        verdict,
+      },
+    };
+  }
+
+  const quantCandidates = shortlist.map((s) => ({
+    ...s,
+    aiGrade: 'QUANT_ONLY' as const,
+  }));
+  const finalSignals = inFlight
+    ? quantCandidates
+    : lockAndHydrateSignals(scope, quantCandidates);
+
+  const verdict = inFlight
+    ? `AI Trade Committee is reviewing Stage-1 ${deskLabel} candidates...`
+    : finalSignals.length > 0
+    ? `${finalSignals.length} ${deskLabel} setup${
+        finalSignals.length === 1 ? '' : 's'
+      } cleared Stage-1 quantitative gates (AI Committee review pending/unavailable).`
+    : `0 ${deskLabel} setups passed quantitative quality gates today — stand aside.`;
+
+  return {
+    signals: finalSignals,
+    rejectedSetups: quantRejects,
+    committeeSummary: {
+      mode: 'QUANT_ONLY' as const,
+      totalScanned,
+      shortlistedCount: shortlist.length,
+      approvedCount: finalSignals.length,
+      standAside: finalSignals.length === 0,
+      verdict,
+    },
+  };
+}
+
 async function getFreshMscAnalysis(force = false): Promise<MscAnalysisOutput> {
   const now = Date.now();
   if (!force && cachedMsc && now - cachedMscAt < 15000) {
@@ -771,7 +885,7 @@ async function getFreshMscAnalysis(force = false): Promise<MscAnalysisOutput> {
 
   const exec = (async () => {
     const store = readStore();
-    const lockedSignals = getLockedSignalsForScope('msc');
+    const lockedSignals = getLockedSignalsForScope('msc_aplus');
     const result = await runPythonEngine<MscAnalysisOutput>({
       command: 'fetch_msc_and_analyze',
       brokers: store.brokers,
@@ -780,7 +894,6 @@ async function getFreshMscAnalysis(force = false): Promise<MscAnalysisOutput> {
     if (!result.ok) {
       throw new Error(result.error || 'MSC analysis failed');
     }
-    result.signals = lockAndHydrateSignals('msc', result.signals || []);
     cachedMsc = result;
     cachedMscAt = Date.now();
     return result;
@@ -810,7 +923,7 @@ async function getFreshIndicesAnalysis(force = false): Promise<IndicesAnalysisOu
 
   const exec = (async () => {
     const store = readStore();
-    const lockedSignals = getLockedSignalsForScope('indices');
+    const lockedSignals = getLockedSignalsForScope('indices_aplus');
     const result = await runPythonEngine<IndicesAnalysisOutput>({
       command: 'fetch_indices_and_analyze',
       brokers: store.brokers,
@@ -819,7 +932,6 @@ async function getFreshIndicesAnalysis(force = false): Promise<IndicesAnalysisOu
     if (!result.ok) {
       throw new Error(result.error || 'Indices analysis failed');
     }
-    result.signals = lockAndHydrateSignals('indices', result.signals || []);
     cachedIndices = result;
     cachedIndicesAt = Date.now();
     return result;
@@ -835,6 +947,128 @@ async function getFreshIndicesAnalysis(force = false): Promise<IndicesAnalysisOu
     if (!force) {
       indicesInFlight = null;
     }
+  }
+}
+
+function mapCandidatesForCommittee(
+  candidates: PythonSignalItem[],
+  lockedTodaySet: Set<string>
+) {
+  return candidates.map((s) => ({
+    symbol: s.symbol,
+    name: s.name,
+    sector: s.sector,
+    direction: s.direction,
+    ltp: s.ltp,
+    entryPrice: s.entryPrice,
+    targetPrice1: s.targetPrice1,
+    stopLoss: s.stopLoss,
+    riskRewardRatio: String(s.riskRewardRatio || '1 : 1.5'),
+    score: Number(s.score || 0),
+    gatesPassed: Number(s.gatesPassed || 0),
+    failedGates: (s.qualityGates || [])
+      .filter((g) => !g.passed)
+      .map((g) => `${g.label} (${g.detail})`),
+    rsi14: s.rsi14,
+    macdHist: s.macdHist,
+    vwap: s.vwap,
+    volSurge: s.volSurge,
+    mtfAligned: s.mtf?.alignedCount,
+    backtestWinRate: s.backtest?.winRatePct,
+    pcr: s.optionStructure?.pcr,
+    callWall: s.optionStructure?.callWall,
+    putWall: s.optionStructure?.putWall,
+    sectorStatus: s.sectorStatus,
+    sectorRelativeStrength: s.sectorRelativeStrength,
+    isLockedToday: lockedTodaySet.has(s.symbol),
+  }));
+}
+
+async function runMscCommitteePipeline(forceMarket = false, manualTrigger = false): Promise<void> {
+  if (mscResearchInFlight) {
+    return mscResearchInFlight;
+  }
+  if (!manualTrigger && Date.now() < geminiCooldownUntil) {
+    return;
+  }
+  mscResearchInFlight = (async () => {
+    try {
+      const msc = await getFreshMscAnalysis(forceMarket);
+      const shortlist = msc.shortlistCandidates || msc.signals || [];
+      const lockedSet = new Set(getLockedSignalsForScope('msc_aplus').map((x) => x.symbol));
+      const { review, error, isRateLimited } = await generateDeskCommitteeReview(
+        'MSC Desk',
+        'MCX Commodity-linked equities, MSCI India leaders & Mid-Small Cap movers',
+        mapCandidatesForCommittee(shortlist, lockedSet),
+        (msc.benchmarks || []).map((b) => ({ label: b.label, ltp: b.ltp, changePct: b.changePct })),
+        cachedNews,
+        msc.vixRegime
+      );
+      if (review) {
+        cachedMscBrief = review;
+        cachedMscBriefError = null;
+        if (review.engineStatus === 'gemini_live') {
+          geminiCooldownUntil = 0;
+        }
+      } else {
+        cachedMscBriefError = error || 'Gemini AI Committee unavailable for MSC';
+        if (isRateLimited) {
+          geminiCooldownUntil = Date.now() + 15 * 60 * 1000;
+        }
+      }
+    } catch (err) {
+      cachedMscBriefError = err instanceof Error ? err.message : 'MSC AI Committee error';
+    }
+  })();
+
+  try {
+    await mscResearchInFlight;
+  } finally {
+    mscResearchInFlight = null;
+  }
+}
+
+async function runIndicesCommitteePipeline(forceMarket = false, manualTrigger = false): Promise<void> {
+  if (indicesResearchInFlight) {
+    return indicesResearchInFlight;
+  }
+  if (!manualTrigger && Date.now() < geminiCooldownUntil) {
+    return;
+  }
+  indicesResearchInFlight = (async () => {
+    try {
+      const idx = await getFreshIndicesAnalysis(forceMarket);
+      const shortlist = idx.shortlistCandidates || idx.signals || [];
+      const lockedSet = new Set(getLockedSignalsForScope('indices_aplus').map((x) => x.symbol));
+      const { review, error, isRateLimited } = await generateDeskCommitteeReview(
+        'Indian Indices Desk',
+        'NIFTY 50, SENSEX, BANK NIFTY, FINNIFTY & NSE Sectoral Indices',
+        mapCandidatesForCommittee(shortlist, lockedSet),
+        (idx.benchmarks || []).map((b) => ({ label: b.label, ltp: b.ltp, changePct: b.changePct })),
+        cachedNews,
+        idx.vixRegime
+      );
+      if (review) {
+        cachedIndicesBrief = review;
+        cachedIndicesBriefError = null;
+        if (review.engineStatus === 'gemini_live') {
+          geminiCooldownUntil = 0;
+        }
+      } else {
+        cachedIndicesBriefError = error || 'Gemini AI Committee unavailable for Indices';
+        if (isRateLimited) {
+          geminiCooldownUntil = Date.now() + 15 * 60 * 1000;
+        }
+      }
+    } catch (err) {
+      cachedIndicesBriefError = err instanceof Error ? err.message : 'Indices AI Committee error';
+    }
+  })();
+
+  try {
+    await indicesResearchInFlight;
+  } finally {
+    indicesResearchInFlight = null;
   }
 }
 
@@ -1240,7 +1474,8 @@ async function ensurePaperMarketCaches(): Promise<Map<string, PaperMarketLookupI
   const map = new Map<string, PaperMarketLookupItem>();
 
   if (cachedMarket) {
-    const sigMap = new Map(cachedMarket.intradaySignals.map((s) => [s.symbol, s]));
+    const filteredMkt = buildQualityFilteredMarketView(cachedMarket);
+    const sigMap = new Map(filteredMkt.intradaySignals.map((s) => [s.symbol, s]));
     for (const q of cachedMarket.quotes) {
       const s = sigMap.get(q.symbol);
       map.set(q.symbol, {
@@ -1260,7 +1495,7 @@ async function ensurePaperMarketCaches(): Promise<Map<string, PaperMarketLookupI
           : undefined,
       });
     }
-    for (const s of cachedMarket.intradaySignals) {
+    for (const s of filteredMkt.intradaySignals) {
       if (!map.has(s.symbol)) {
         map.set(s.symbol, {
           symbol: s.symbol,
@@ -1281,19 +1516,16 @@ async function ensurePaperMarketCaches(): Promise<Map<string, PaperMarketLookupI
   }
 
   if (cachedIndices) {
-    const idxSigMap = new Map(cachedIndices.signals.map((s) => [s.symbol, s]));
+    const filteredIdx = buildDeskFilteredView(
+      'indices_aplus',
+      'Indices',
+      cachedIndices,
+      cachedIndicesBrief,
+      Boolean(indicesResearchInFlight)
+    );
+    const idxSigMap = new Map(filteredIdx.signals.map((s) => [s.symbol, s]));
     for (const q of cachedIndices.quotes) {
-      const s = idxSigMap.get(q.symbol) as
-        | {
-            direction: 'BUY' | 'SELL';
-            entryPrice?: number;
-            targetPrice1?: number;
-            targetPrice2?: number;
-            stopLoss?: number;
-            signalTimeIST?: string;
-            ltp: number;
-          }
-        | undefined;
+      const s = idxSigMap.get(q.symbol);
       map.set(q.symbol, {
         symbol: q.symbol,
         name: q.name,
@@ -1725,13 +1957,27 @@ async function startServer() {
   app.get('/api/market/msc', requireAuth, async (_req, res) => {
     try {
       const msc = await getFreshMscAnalysis(false);
+      if (!cachedMscBrief && !mscResearchInFlight && Date.now() >= geminiCooldownUntil) {
+        void runMscCommitteePipeline(false, false);
+      }
+      const filtered = buildDeskFilteredView(
+        'msc_aplus',
+        'MSC',
+        msc,
+        cachedMscBrief,
+        Boolean(mscResearchInFlight)
+      );
       res.json({
         generatedAt: msc.generatedAt,
         dataSource: msc.dataSource,
         vixRegime: msc.vixRegime,
         benchmarks: msc.benchmarks || [],
         quotes: msc.quotes || [],
-        signals: msc.signals || [],
+        signals: filtered.signals,
+        rejectedSetups: filtered.rejectedSetups,
+        committeeSummary: filtered.committeeSummary,
+        briefError: cachedMscBriefError,
+        researchRunning: Boolean(mscResearchInFlight),
       });
     } catch (err) {
       res.status(500).json({
@@ -1742,14 +1988,26 @@ async function startServer() {
 
   app.post('/api/market/msc/refresh', requireAuth, async (_req, res) => {
     try {
-      const msc = await getFreshMscAnalysis(true);
+      await runMscCommitteePipeline(true, true);
+      const msc = await getFreshMscAnalysis(false);
+      const filtered = buildDeskFilteredView(
+        'msc_aplus',
+        'MSC',
+        msc,
+        cachedMscBrief,
+        Boolean(mscResearchInFlight)
+      );
       res.json({
         generatedAt: msc.generatedAt,
         dataSource: msc.dataSource,
         vixRegime: msc.vixRegime,
         benchmarks: msc.benchmarks || [],
         quotes: msc.quotes || [],
-        signals: msc.signals || [],
+        signals: filtered.signals,
+        rejectedSetups: filtered.rejectedSetups,
+        committeeSummary: filtered.committeeSummary,
+        briefError: cachedMscBriefError,
+        researchRunning: Boolean(mscResearchInFlight),
       });
     } catch (err) {
       res.status(500).json({
@@ -1796,7 +2054,7 @@ async function startServer() {
             if (t.volume > 0) q.volume = t.volume;
           }
         }
-        for (const sig of cachedMsc.signals) {
+        for (const sig of cachedMsc.shortlistCandidates || cachedMsc.signals || []) {
           const t = tickMap.get(sig.symbol);
           if (t) {
             sig.ltp = t.ltp;
@@ -1806,11 +2064,26 @@ async function startServer() {
         if (tickRes.dataSource) cachedMsc.dataSource = tickRes.dataSource;
       }
 
+      const filtered = cachedMsc
+        ? buildDeskFilteredView(
+            'msc_aplus',
+            'MSC',
+            cachedMsc,
+            cachedMscBrief,
+            Boolean(mscResearchInFlight)
+          )
+        : null;
+
       res.json({
         generatedAt: tickRes.generatedAt,
         dataSource: tickRes.dataSource,
         benchmarks: cachedMsc?.benchmarks || tickRes.benchmarks || [],
         quoteTicks: tickRes.quoteTicks || [],
+        signals: filtered?.signals,
+        rejectedSetups: filtered?.rejectedSetups,
+        committeeSummary: filtered?.committeeSummary,
+        briefError: cachedMscBriefError,
+        researchRunning: Boolean(mscResearchInFlight),
       });
     } catch (err) {
       res.status(500).json({
@@ -1823,13 +2096,27 @@ async function startServer() {
   app.get('/api/market/indices', requireAuth, async (_req, res) => {
     try {
       const idx = await getFreshIndicesAnalysis(false);
+      if (!cachedIndicesBrief && !indicesResearchInFlight && Date.now() >= geminiCooldownUntil) {
+        void runIndicesCommitteePipeline(false, false);
+      }
+      const filtered = buildDeskFilteredView(
+        'indices_aplus',
+        'Indices',
+        idx,
+        cachedIndicesBrief,
+        Boolean(indicesResearchInFlight)
+      );
       res.json({
         generatedAt: idx.generatedAt,
         dataSource: idx.dataSource,
         vixRegime: idx.vixRegime,
         benchmarks: idx.benchmarks || [],
         quotes: idx.quotes || [],
-        signals: idx.signals || [],
+        signals: filtered.signals,
+        rejectedSetups: filtered.rejectedSetups,
+        committeeSummary: filtered.committeeSummary,
+        briefError: cachedIndicesBriefError,
+        researchRunning: Boolean(indicesResearchInFlight),
       });
     } catch (err) {
       res.status(500).json({
@@ -1840,14 +2127,26 @@ async function startServer() {
 
   app.post('/api/market/indices/refresh', requireAuth, async (_req, res) => {
     try {
-      const idx = await getFreshIndicesAnalysis(true);
+      await runIndicesCommitteePipeline(true, true);
+      const idx = await getFreshIndicesAnalysis(false);
+      const filtered = buildDeskFilteredView(
+        'indices_aplus',
+        'Indices',
+        idx,
+        cachedIndicesBrief,
+        Boolean(indicesResearchInFlight)
+      );
       res.json({
         generatedAt: idx.generatedAt,
         dataSource: idx.dataSource,
         vixRegime: idx.vixRegime,
         benchmarks: idx.benchmarks || [],
         quotes: idx.quotes || [],
-        signals: idx.signals || [],
+        signals: filtered.signals,
+        rejectedSetups: filtered.rejectedSetups,
+        committeeSummary: filtered.committeeSummary,
+        briefError: cachedIndicesBriefError,
+        researchRunning: Boolean(indicesResearchInFlight),
       });
     } catch (err) {
       res.status(500).json({
@@ -1901,7 +2200,7 @@ async function startServer() {
             if (t.volume > 0) q.volume = t.volume;
           }
         }
-        for (const sig of cachedIndices.signals) {
+        for (const sig of cachedIndices.shortlistCandidates || cachedIndices.signals || []) {
           const t = tickMap.get(sig.symbol);
           if (t) {
             sig.ltp = t.ltp;
@@ -1911,11 +2210,26 @@ async function startServer() {
         if (tickRes.dataSource) cachedIndices.dataSource = tickRes.dataSource;
       }
 
+      const filtered = cachedIndices
+        ? buildDeskFilteredView(
+            'indices_aplus',
+            'Indices',
+            cachedIndices,
+            cachedIndicesBrief,
+            Boolean(indicesResearchInFlight)
+          )
+        : null;
+
       res.json({
         generatedAt: tickRes.generatedAt,
         dataSource: tickRes.dataSource,
         benchmarks: cachedIndices?.benchmarks || tickRes.benchmarks || [],
         quoteTicks: tickRes.quoteTicks || [],
+        signals: filtered?.signals,
+        rejectedSetups: filtered?.rejectedSetups,
+        committeeSummary: filtered?.committeeSummary,
+        briefError: cachedIndicesBriefError,
+        researchRunning: Boolean(indicesResearchInFlight),
       });
     } catch (err) {
       res.status(500).json({

@@ -3,13 +3,20 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   BellPlus,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
+  Filter,
   Minus,
   RefreshCw,
   Search,
+  ShieldAlert,
+  ShieldCheck,
   TrendingDown,
   TrendingUp,
   Wallet,
+  XCircle,
 } from 'lucide-react';
 import { PriceChart } from '../components/PriceChart';
 import { RiskCalculator } from '../components/RiskCalculator';
@@ -64,19 +71,25 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
   const [directionFilter, setDirectionFilter] = useState<DirectionFilter>('ALL');
   const [query, setQuery] = useState('');
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
+  const [showRejectedLog, setShowRejectedLog] = useState(false);
   const workbenchRef = useRef<HTMLDivElement | null>(null);
 
   const loadIndices = useCallback(async () => {
     try {
       const res = await apiRequest<IndicesDashboardPayload>('/api/market/indices');
+      if (!res || !Array.isArray(res.signals)) {
+        throw new Error('Indices feed returned an incomplete response. Please retry.');
+      }
       setData(res);
       setError(null);
-      if (res.signals?.length) {
+      if (res.signals.length > 0) {
         setSelectedSymbol((prev) =>
           prev && res.signals.some((s) => s.symbol === prev)
             ? prev
             : res.signals[0].symbol
         );
+      } else {
+        setSelectedSymbol(null);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load Indices market data');
@@ -96,6 +109,18 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
     }
   }, [data?.quotes, onQuotesLoaded]);
 
+  // Keep selectedSymbol valid whenever qualified signals change
+  useEffect(() => {
+    const signals = data?.signals || [];
+    if (signals.length === 0) {
+      if (selectedSymbol !== null) setSelectedSymbol(null);
+      return;
+    }
+    if (!selectedSymbol || !signals.some((s) => s.symbol === selectedSymbol)) {
+      setSelectedSymbol(signals[0].symbol);
+    }
+  }, [data?.signals, selectedSymbol]);
+
   // Keep NIFTY 50, SENSEX & BANK NIFTY synced at 1-second speed with SSE stream ticks
   const liveCoreMap = useMemo(() => {
     const map = new Map<string, IndexQuote>();
@@ -105,7 +130,7 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
     return map;
   }, [liveIndices]);
 
-  // Live 3-second tick polling across all 12 NSE/BSE indices
+  // Live 3-second tick polling across all 12 NSE/BSE indices + AI Committee updates
   useEffect(() => {
     const timer = setInterval(async () => {
       try {
@@ -123,12 +148,17 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
             low: number;
             volume: number;
           }>;
+          signals?: IndicesDashboardPayload['signals'];
+          rejectedSetups?: IndicesDashboardPayload['rejectedSetups'];
+          committeeSummary?: IndicesDashboardPayload['committeeSummary'];
+          briefError?: string | null;
+          researchRunning?: boolean;
         }>('/api/market/indices/ticks');
 
         const tickMap = new Map((ticks.quoteTicks || []).map((q) => [q.symbol, q]));
         setData((prev) => {
           if (!prev) return prev;
-          const nextQuotes = prev.quotes.map((q) => {
+          const nextQuotes = (prev.quotes || []).map((q) => {
             const t = tickMap.get(q.symbol);
             return t
               ? {
@@ -142,16 +172,29 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                 }
               : q;
           });
+          const baseSignals = Array.isArray(ticks.signals)
+            ? ticks.signals
+            : prev.signals || [];
           return {
             ...prev,
             generatedAt: ticks.generatedAt || prev.generatedAt,
             dataSource: ticks.dataSource || prev.dataSource,
             benchmarks: ticks.benchmarks?.length ? ticks.benchmarks : prev.benchmarks,
             quotes: nextQuotes,
-            signals: prev.signals.map((sig) => {
+            signals: baseSignals.map((sig) => {
               const t = tickMap.get(sig.symbol);
               return t ? { ...sig, ltp: t.ltp } : sig;
             }),
+            rejectedSetups: Array.isArray(ticks.rejectedSetups)
+              ? ticks.rejectedSetups
+              : prev.rejectedSetups,
+            committeeSummary: ticks.committeeSummary ?? prev.committeeSummary,
+            briefError:
+              ticks.briefError !== undefined ? ticks.briefError : prev.briefError,
+            researchRunning:
+              ticks.researchRunning !== undefined
+                ? ticks.researchRunning
+                : prev.researchRunning,
           };
         });
       } catch {
@@ -168,9 +211,26 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
       const res = await apiRequest<IndicesDashboardPayload>('/api/market/indices/refresh', {
         method: 'POST',
       });
+      if (!res || !Array.isArray(res.signals)) {
+        throw new Error('Indices rescan returned an incomplete response. Please retry.');
+      }
       setData(res);
       setError(null);
-      setNotice('Indices setups and live levels refreshed');
+      if (res.signals.length === 0) {
+        setSelectedSymbol(null);
+        setNotice('Stand aside: 0 index setups met all quality & AI committee gates');
+      } else {
+        setSelectedSymbol((prev) =>
+          prev && res.signals.some((s) => s.symbol === prev)
+            ? prev
+            : res.signals[0].symbol
+        );
+        setNotice(
+          `Approved ${res.signals.length} qualified index setup${
+            res.signals.length === 1 ? '' : 's'
+          }: ${res.signals.map((s) => s.symbol).join(', ')}`
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to refresh Indices opportunities');
     } finally {
@@ -259,6 +319,22 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
     return segmentSignals.filter((s) => s.direction === directionFilter);
   }, [segmentSignals, directionFilter]);
 
+  const filteredQuotes = useMemo(() => {
+    const qLower = query.trim().toLowerCase();
+    return mergedQuotes.filter((q) => {
+      if (segmentFilter !== 'ALL' && q.indexSegment !== segmentFilter) return false;
+      if (
+        qLower &&
+        !q.symbol.toLowerCase().includes(qLower) &&
+        !q.name.toLowerCase().includes(qLower) &&
+        !q.sector.toLowerCase().includes(qLower)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [mergedQuotes, segmentFilter, query]);
+
   const activeSignal =
     filteredSignals.find((s) => s.symbol === selectedSymbol) ||
     filteredSignals[0] ||
@@ -273,7 +349,24 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
     return map;
   }, [mergedQuotes]);
 
+  const signalBySymbol = useMemo(() => {
+    const map = new Map<string, IndicesDashboardPayload['signals'][number]>();
+    for (const s of mergedSignals) {
+      map.set(s.symbol, s);
+    }
+    return map;
+  }, [mergedSignals]);
+
+  const rejectionBySymbol = useMemo(() => {
+    const map = new Map<string, NonNullable<IndicesDashboardPayload['rejectedSetups']>[number]>();
+    for (const r of data?.rejectedSetups || []) {
+      map.set(r.symbol, r);
+    }
+    return map;
+  }, [data?.rejectedSetups]);
+
   const handleInspect = (sym: string) => {
+    if (!mergedSignals.some((s) => s.symbol === sym)) return;
     setSelectedSymbol(sym);
     workbenchRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
@@ -368,14 +461,28 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                 : isDark
                 ? '#F87171'
                 : '#DC2626';
+            const isQualifiedBm = signalBySymbol.has(idx.symbol);
             const isActiveCard = activeSignal?.symbol === idx.symbol;
 
             return (
-              <button
+              <div
                 key={idx.symbol}
-                type="button"
-                onClick={() => handleInspect(idx.symbol)}
-                className={`text-left bg-white dark:bg-slate-900 border rounded-xl p-4 sm:p-5 flex items-center justify-between gap-4 transition-colors cursor-pointer ${
+                onClick={isQualifiedBm ? () => handleInspect(idx.symbol) : undefined}
+                role={isQualifiedBm ? 'button' : undefined}
+                tabIndex={isQualifiedBm ? 0 : undefined}
+                onKeyDown={
+                  isQualifiedBm
+                    ? (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleInspect(idx.symbol);
+                        }
+                      }
+                    : undefined
+                }
+                className={`text-left bg-white dark:bg-slate-900 border rounded-xl p-4 sm:p-5 flex items-center justify-between gap-4 transition-colors ${
+                  isQualifiedBm ? 'cursor-pointer' : ''
+                } ${
                   isActiveCard
                     ? 'border-blue-500 dark:border-blue-500'
                     : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
@@ -482,29 +589,38 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                     </div>
                   </div>
                 </div>
-              </button>
+              </div>
             );
           })}
         </section>
       )}
 
-      {/* Header, Filters & Workbench */}
+      {/* Header, Gatekeeper Verdict & Workbench */}
       {data && (
         <section ref={workbenchRef} className="space-y-4">
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div>
               <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
-                Indices Live Signals &amp; Recommendations ({filteredSignals.length}) ·{' '}
-                <span className="font-mono text-base text-emerald-700 dark:text-emerald-400">
-                  {buyCount} BUY
-                </span>{' '}
-                &amp;{' '}
-                <span className="font-mono text-base text-red-600 dark:text-red-400">
-                  {sellCount} SELL
-                </span>
+                Qualified Index Setups · Quality Over Quantity ·{' '}
+                {mergedSignals.length === 0 ? (
+                  <span className="font-mono text-base text-amber-700 dark:text-amber-400">
+                    0 Qualified · Stand Aside
+                  </span>
+                ) : (
+                  <>
+                    <span className="font-mono text-base text-emerald-700 dark:text-emerald-400">
+                      {buyCount} BUY
+                    </span>{' '}
+                    &amp;{' '}
+                    <span className="font-mono text-base text-red-600 dark:text-red-400">
+                      {sellCount} SELL
+                    </span>
+                  </>
+                )}
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                NIFTY 50, SENSEX, BANK NIFTY, FINNIFTY &amp; Sectoral Indices · {data.dataSource} · Updated{' '}
+                2-Stage Gatekeeper: Quantitative Quality Gates → AI Risk Committee (AI-Determined Qualification) ·{' '}
+                {data.dataSource} · Updated{' '}
                 <span className="font-mono tabular-nums">
                   {new Date(data.generatedAt).toLocaleTimeString('en-IN', {
                     hour: '2-digit',
@@ -538,388 +654,650 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-                <span>{refreshing ? 'Scanning...' : 'Refresh Indices'}</span>
+                <span>{refreshing ? 'Scanning...' : 'Rescan Quality Setups'}</span>
               </button>
             </div>
           </div>
 
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg self-start">
-              {([
-                { key: 'ALL', label: `All Indices (${segmentCounts.ALL})` },
-                { key: 'CORE', label: `Nifty · Sensex · Bank (${segmentCounts.CORE})` },
-                { key: 'FNO_BROAD', label: `F&O & Broad (${segmentCounts.FNO_BROAD})` },
-                { key: 'SECTORAL', label: `Sectoral (${segmentCounts.SECTORAL})` },
-              ] as const).map((seg) => (
-                <button
-                  key={seg.key}
-                  type="button"
-                  onClick={() => setSegmentFilter(seg.key)}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                    segmentFilter === seg.key
-                      ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                  }`}
-                >
-                  {seg.label}
-                </button>
-              ))}
-            </div>
-
-            <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg self-start">
-              {([
-                { key: 'ALL', label: `All (${segmentSignals.length})` },
-                { key: 'BUY', label: `BUY (${buyCount})` },
-                { key: 'SELL', label: `SELL (${sellCount})` },
-              ] as const).map((dir) => (
-                <button
-                  key={dir.key}
-                  type="button"
-                  onClick={() => setDirectionFilter(dir.key)}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                    directionFilter === dir.key
-                      ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                  }`}
-                >
-                  {dir.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden lg:max-h-[840px] lg:overflow-y-auto">
-              {filteredSignals.length === 0 ? (
-                <div className="p-8 text-center space-y-3">
-                  <p className="text-sm text-slate-500 dark:text-slate-400">
-                    No indices match the selected filter.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSegmentFilter('ALL');
-                      setDirectionFilter('ALL');
-                      setQuery('');
-                    }}
-                    className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 dark:bg-blue-600 rounded-lg cursor-pointer"
-                  >
-                    Reset Filters
-                  </button>
-                </div>
-              ) : (
-                filteredSignals.map((sig) => {
-                  const isSelected = activeSignal?.symbol === sig.symbol;
-                  const isBuy = sig.direction === 'BUY';
-                  const q = quoteMap.get(sig.symbol);
-                  const chgUp = (q?.changePct ?? 0) >= 0;
-                  const segName = sig.indexSegment ? SEGMENT_LABELS[sig.indexSegment] : 'Index';
-
-                  return (
-                    <button
-                      key={sig.symbol}
-                      type="button"
-                      onClick={() => setSelectedSymbol(sig.symbol)}
-                      className={`w-full text-left p-4 sm:p-5 transition-colors cursor-pointer block ${
-                        isSelected
-                          ? 'bg-slate-50 dark:bg-slate-800/80'
-                          : 'hover:bg-slate-50/60 dark:hover:bg-slate-800/40'
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono font-semibold rounded border ${
-                                isBuy
-                                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/80'
-                                  : 'bg-red-50 dark:bg-red-950/60 text-red-800 dark:text-red-300 border-red-200 dark:border-red-800/80'
-                              }`}
-                            >
-                              {isBuy ? (
-                                <ArrowUpRight className="w-3 h-3" />
-                              ) : (
-                                <ArrowDownRight className="w-3 h-3" />
-                              )}
-                              {sig.direction}
-                            </span>
-                            <span className="font-display text-base font-bold text-slate-900 dark:text-slate-100">
-                              {sig.symbol}
-                            </span>
-                            {isSelected && (
-                              <span className="text-[11px] font-medium text-blue-700 dark:text-blue-400">
-                                Viewing
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 truncate">
-                            {sig.name} · {segName}
-                          </p>
-                        </div>
-
-                        <div className="text-right shrink-0">
-                          <div className="text-sm font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
-                            {fmtPts(sig.ltp)}
-                          </div>
-                          <div
-                            className={`text-[11px] font-mono tabular-nums ${
-                              chgUp
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : 'text-red-600 dark:text-red-400'
-                            }`}
-                          >
-                            {q
-                              ? `${chgUp ? '+' : ''}${q.changePct.toFixed(2)}%`
-                              : `R:R ${sig.riskRewardRatio}`}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-3 gap-2 mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs font-mono tabular-nums">
-                        <div>
-                          <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
-                            Entry
-                          </span>
-                          <span className="font-semibold text-slate-900 dark:text-slate-100">
-                            {fmtPts(sig.entryPrice)}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
-                            Target 1
-                          </span>
-                          <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                            {fmtPts(sig.targetPrice1)}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
-                            Stop Loss
-                          </span>
-                          <span className="font-semibold text-red-600 dark:text-red-400">
-                            {fmtPts(sig.stopLoss)}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                        <span>
-                          MTF {sig.mtf ? `${sig.mtf.alignedCount}/3` : '—'} · Win{' '}
-                          {sig.backtest ? `${sig.backtest.winRatePct.toFixed(0)}%` : '—'} · PCR{' '}
-                          {sig.optionStructure ? sig.optionStructure.pcr.toFixed(2) : '—'}
-                        </span>
-                        <span className="inline-flex items-center gap-2">
-                          {sig.signalTimeIST && (
-                            <span className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
-                              <Clock className="w-3 h-3 shrink-0" />
-                              {sig.signalTimeIST}
-                            </span>
-                          )}
-                          <span>R:R {sig.riskRewardRatio}</span>
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-
-            {activeSignal && (
-              <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-6">
-                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <span
-                        className={`inline-flex items-center gap-1 px-2.5 py-0.5 text-xs font-mono font-semibold rounded border ${
-                          activeSignal.direction === 'BUY'
-                            ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/80'
-                            : 'bg-red-50 dark:bg-red-950/60 text-red-800 dark:text-red-300 border-red-200 dark:border-red-800/80'
-                        }`}
-                      >
-                        {activeSignal.direction === 'BUY' ? (
-                          <ArrowUpRight className="w-3.5 h-3.5" />
-                        ) : (
-                          <ArrowDownRight className="w-3.5 h-3.5" />
-                        )}
-                        {activeSignal.direction} SIGNAL
-                      </span>
-                      <h3 className="font-display text-xl font-bold text-slate-900 dark:text-slate-100">
-                        {activeSignal.symbol} · {activeSignal.name}
-                      </h3>
-                    </div>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 font-mono tabular-nums">
-                      {activeSignal.sector} · RSI(14) {activeSignal.rsi14} · VWAP{' '}
-                      {fmtPts(activeSignal.vwap)} · {activeSignal.conviction} Conviction
-                      {activeSignal.signalTimeIST ? ` · Generated ${activeSignal.signalTimeIST}` : ''}
-                    </p>
-                  </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    {onPaperTrade && (
-                      <button
-                        type="button"
-                        onClick={() => onPaperTrade(activeSignal.symbol)}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                      >
-                        <Wallet className="w-3.5 h-3.5" />
-                        <span>Paper Trade</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => onCreateAlert(activeSignal.symbol)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      <BellPlus className="w-3.5 h-3.5" />
-                      <span>Set Alert</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
-                  <div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">Live Level</div>
-                    <div className="text-base font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
-                      {fmtPts(activeSignal.ltp)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">Entry Level</div>
-                    <div className="text-base font-mono font-bold tabular-nums text-blue-700 dark:text-blue-400">
-                      {fmtPts(activeSignal.entryPrice)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">Target 1</div>
-                    <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
-                      {fmtPts(activeSignal.targetPrice1)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">Target 2</div>
-                    <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
-                      {fmtPts(activeSignal.targetPrice2)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">Stop Loss</div>
-                    <div className="text-base font-mono font-bold tabular-nums text-red-600 dark:text-red-400">
-                      {fmtPts(activeSignal.stopLoss)}
-                    </div>
-                  </div>
-                </div>
-
-                <PriceChart signal={activeSignal} />
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 pt-4 border-t border-slate-100 dark:border-slate-800">
-                  <div className="space-y-1">
-                    <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
-                      Multi-Timeframe (15m/1H/1D)
-                    </div>
-                    {activeSignal.mtf ? (
-                      <>
-                        <div className="text-xs font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                          {activeSignal.mtf.alignedCount}/3 Aligned
-                        </div>
-                        <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                          15m {activeSignal.mtf.tf15m.slice(0, 4)} · 1H{' '}
-                          {activeSignal.mtf.tf1h.slice(0, 4)} · 1D{' '}
-                          {activeSignal.mtf.tf1d.slice(0, 4)}
-                        </div>
-                      </>
-                    ) : (
-                      <div className="text-xs text-slate-500 dark:text-slate-400">Calculating</div>
-                    )}
-                  </div>
-
-                  <div className="space-y-1 sm:border-l sm:border-slate-100 dark:sm:border-slate-800 sm:pl-4">
-                    <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
-                      Options OI &amp; Strike Levels
-                    </div>
-                    {activeSignal.optionStructure ? (
-                      <>
-                        <div className="text-xs font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                          PCR {activeSignal.optionStructure.pcr.toFixed(2)} · Max Pain{' '}
-                          {activeSignal.optionStructure.maxPain.toLocaleString('en-IN')}
-                        </div>
-                        <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                          CW {activeSignal.optionStructure.callWall.toLocaleString('en-IN')} · PW{' '}
-                          {activeSignal.optionStructure.putWall.toLocaleString('en-IN')}
-                        </div>
-                      </>
-                    ) : (
-                      <div className="text-xs text-slate-500 dark:text-slate-400">Unavailable</div>
-                    )}
-                  </div>
-
-                  <div className="space-y-1 xl:border-l xl:border-slate-100 dark:xl:border-slate-800 xl:pl-4">
-                    <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
-                      Walk-Forward Backtest
-                    </div>
-                    {activeSignal.backtest ? (
-                      <>
-                        <div className="text-xs font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                          {activeSignal.backtest.winRatePct.toFixed(1)}% Win (
-                          {activeSignal.backtest.wins}W/{activeSignal.backtest.losses}L)
-                        </div>
-                        <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                          Avg {activeSignal.backtest.avgReturnR >= 0 ? '+' : ''}
-                          {activeSignal.backtest.avgReturnR.toFixed(2)}R · Weight{' '}
-                          {activeSignal.backtest.calibrationWeight.toFixed(2)}x
-                        </div>
-                      </>
-                    ) : (
-                      <div className="text-xs text-slate-500 dark:text-slate-400">Insufficient bars</div>
-                    )}
-                  </div>
-
-                  <div className="space-y-1 sm:border-l sm:border-slate-100 dark:sm:border-slate-800 sm:pl-4">
-                    <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
-                      Relative Strength vs. NIFTY 50
-                    </div>
-                    <div className="text-xs font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                      {activeSignal.sectorStatus ?? 'INLINE'} (
-                      {(activeSignal.sectorRelativeStrength ?? 0) >= 0 ? '+' : ''}
-                      {(activeSignal.sectorRelativeStrength ?? 0).toFixed(2)}%)
-                    </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {activeSignal.indexSegment ? SEGMENT_LABELS[activeSignal.indexSegment] : 'Index'}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2">
-                  <h4 className="font-display text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    Python Technical Indicators
-                  </h4>
-                  <ul className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1.5 text-xs text-slate-600 dark:text-slate-400">
-                    {activeSignal.technicalReasons.map((reason, idx) => (
-                      <li key={idx} className="leading-relaxed">
-                        · {reason}
-                      </li>
-                    ))}
-                    <li className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                      · Pivot R1 {fmtPts(activeSignal.pivotR1)} · S1 {fmtPts(activeSignal.pivotS1)}
-                    </li>
-                  </ul>
-                </div>
-
-                <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
-                  <RiskCalculator signal={activeSignal} vixRegime={data.vixRegime} />
+          {/* AI & Quant Committee Funnel Summary Bar */}
+          {data.committeeSummary && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-start sm:items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300">
+                {data.committeeSummary.standAside ? (
+                  <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+                ) : (
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5 sm:mt-0" />
+                )}
+                <div>
+                  <span className="font-semibold text-slate-900 dark:text-slate-100">
+                    {data.committeeSummary.mode === 'AI_AND_QUANT'
+                      ? 'AI + Quant Committee: '
+                      : 'Quant Gatekeeper: '}
+                  </span>
+                  <span>{data.committeeSummary.verdict}</span>
                 </div>
               </div>
-            )}
-          </div>
+              <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 shrink-0 whitespace-nowrap">
+                Scanned {data.committeeSummary.totalScanned} · Shortlisted{' '}
+                {data.committeeSummary.shortlistedCount} ·{' '}
+                {data.committeeSummary.mode === 'AI_AND_QUANT' ? 'AI Approved' : 'Quant Qualified'}{' '}
+                <span className="font-semibold text-slate-900 dark:text-slate-100">
+                  {data.committeeSummary.approvedCount}
+                </span>
+              </div>
+            </div>
+          )}
 
-          {/* All Indices Live Price & Recommendations Matrix */}
+          {mergedSignals.length > 0 && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg self-start">
+                {([
+                  { key: 'ALL', label: `All Indices (${segmentCounts.ALL})` },
+                  { key: 'CORE', label: `Nifty · Sensex · Bank (${segmentCounts.CORE})` },
+                  { key: 'FNO_BROAD', label: `F&O & Broad (${segmentCounts.FNO_BROAD})` },
+                  { key: 'SECTORAL', label: `Sectoral (${segmentCounts.SECTORAL})` },
+                ] as const).map((seg) => (
+                  <button
+                    key={seg.key}
+                    type="button"
+                    onClick={() => setSegmentFilter(seg.key)}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                      segmentFilter === seg.key
+                        ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    {seg.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg self-start">
+                {([
+                  { key: 'ALL', label: `All (${segmentSignals.length})` },
+                  { key: 'BUY', label: `BUY (${buyCount})` },
+                  { key: 'SELL', label: `SELL (${sellCount})` },
+                ] as const).map((dir) => (
+                  <button
+                    key={dir.key}
+                    type="button"
+                    onClick={() => setDirectionFilter(dir.key)}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                      directionFilter === dir.key
+                        ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    {dir.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {mergedSignals.length === 0 ? (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1.5 max-w-2xl">
+                <div className="flex items-center gap-2 text-amber-700 dark:text-amber-400 text-xs font-mono font-semibold uppercase tracking-wide">
+                  <ShieldAlert className="w-4 h-4 shrink-0" />
+                  <span>Capital Protection Mode · Stand Aside</span>
+                </div>
+                <h3 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100">
+                  0 Qualified Index Setups Today
+                </h3>
+                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                  No Indian indices (NIFTY 50, SENSEX, BANK NIFTY, FINNIFTY, or sectoral indices) passed all quantitative quality gates and AI risk committee verification. Skipping range-bound or choppy index sessions protects capital.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleRefresh}
+                disabled={refreshing}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 rounded-lg transition-colors cursor-pointer whitespace-nowrap self-start sm:self-center shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                <span>{refreshing ? 'Rescanning...' : 'Rescan Index Gates'}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden lg:max-h-[840px] lg:overflow-y-auto">
+                {filteredSignals.length === 0 ? (
+                  <div className="p-8 text-center space-y-3">
+                    <p className="text-sm text-slate-500 dark:text-slate-400">
+                      No qualified index setups match the selected filter.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSegmentFilter('ALL');
+                        setDirectionFilter('ALL');
+                        setQuery('');
+                      }}
+                      className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 dark:bg-blue-600 rounded-lg cursor-pointer"
+                    >
+                      Reset Filters
+                    </button>
+                  </div>
+                ) : (
+                  filteredSignals.map((sig) => {
+                    const isSelected = activeSignal?.symbol === sig.symbol;
+                    const isBuy = sig.direction === 'BUY';
+                    const q = quoteMap.get(sig.symbol);
+                    const chgUp = (q?.changePct ?? 0) >= 0;
+                    const segName = sig.indexSegment ? SEGMENT_LABELS[sig.indexSegment] : 'Index';
+                    const gradeLabel =
+                      sig.aiGrade === 'A+'
+                        ? 'A+ Sniper'
+                        : sig.aiGrade === 'A'
+                        ? 'A Qualified'
+                        : 'Quant Gate';
+
+                    return (
+                      <button
+                        key={sig.symbol}
+                        type="button"
+                        onClick={() => setSelectedSymbol(sig.symbol)}
+                        className={`w-full text-left p-4 sm:p-5 transition-colors cursor-pointer block ${
+                          isSelected
+                            ? 'bg-slate-50 dark:bg-slate-800/80'
+                            : 'hover:bg-slate-50/60 dark:hover:bg-slate-800/40'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono font-semibold rounded border ${
+                                  isBuy
+                                    ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/80'
+                                    : 'bg-red-50 dark:bg-red-950/60 text-red-800 dark:text-red-300 border-red-200 dark:border-red-800/80'
+                                }`}
+                              >
+                                {isBuy ? (
+                                  <ArrowUpRight className="w-3 h-3" />
+                                ) : (
+                                  <ArrowDownRight className="w-3 h-3" />
+                                )}
+                                {sig.direction}
+                              </span>
+                              <span className="font-display text-base font-bold text-slate-900 dark:text-slate-100">
+                                {sig.symbol}
+                              </span>
+                              <span
+                                className={`text-[11px] font-mono font-semibold ${
+                                  sig.aiGrade === 'A+'
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : sig.aiGrade === 'A'
+                                    ? 'text-blue-700 dark:text-blue-400'
+                                    : 'text-slate-600 dark:text-slate-300'
+                                }`}
+                              >
+                                · {gradeLabel}
+                              </span>
+                              {isSelected && (
+                                <span className="text-[11px] font-medium text-blue-700 dark:text-blue-400">
+                                  · Viewing
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 truncate">
+                              {sig.name} · {segName}
+                            </p>
+                          </div>
+
+                          <div className="text-right shrink-0">
+                            <div className="text-sm font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                              {fmtPts(sig.ltp)}
+                            </div>
+                            <div
+                              className={`text-[11px] font-mono tabular-nums ${
+                                chgUp
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-red-600 dark:text-red-400'
+                              }`}
+                            >
+                              {q
+                                ? `${chgUp ? '+' : ''}${q.changePct.toFixed(2)}%`
+                                : `R:R ${sig.riskRewardRatio}`}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2 mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs font-mono tabular-nums">
+                          <div>
+                            <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
+                              Entry
+                            </span>
+                            <span className="font-semibold text-slate-900 dark:text-slate-100">
+                              {fmtPts(sig.entryPrice)}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
+                              Target 1
+                            </span>
+                            <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                              {fmtPts(sig.targetPrice1)}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
+                              Stop Loss
+                            </span>
+                            <span className="font-semibold text-red-600 dark:text-red-400">
+                              {fmtPts(sig.stopLoss)}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                          <span>
+                            Gates{' '}
+                            {sig.gatesPassed ??
+                              (sig.qualityGates?.filter((g) => g.passed).length ?? 0)}
+                            /6 · MTF {sig.mtf ? `${sig.mtf.alignedCount}/3` : '—'} · Win{' '}
+                            {sig.backtest ? `${sig.backtest.winRatePct.toFixed(0)}%` : '—'}
+                          </span>
+                          <span className="inline-flex items-center gap-2">
+                            {sig.signalTimeIST && (
+                              <span className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                                <Clock className="w-3 h-3 shrink-0" />
+                                {sig.signalTimeIST}
+                              </span>
+                            )}
+                            <span>R:R {sig.riskRewardRatio}</span>
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              {activeSignal && (
+                <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-6">
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <span
+                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 text-xs font-mono font-semibold rounded border ${
+                            activeSignal.direction === 'BUY'
+                              ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/80'
+                              : 'bg-red-50 dark:bg-red-950/60 text-red-800 dark:text-red-300 border-red-200 dark:border-red-800/80'
+                          }`}
+                        >
+                          {activeSignal.direction === 'BUY' ? (
+                            <ArrowUpRight className="w-3.5 h-3.5" />
+                          ) : (
+                            <ArrowDownRight className="w-3.5 h-3.5" />
+                          )}
+                          {activeSignal.direction} SIGNAL
+                        </span>
+                        <h3 className="font-display text-xl font-bold text-slate-900 dark:text-slate-100">
+                          {activeSignal.symbol} · {activeSignal.name}
+                        </h3>
+                        <span
+                          className={`px-2 py-0.5 text-[11px] font-mono font-semibold rounded border ${
+                            activeSignal.aiGrade === 'A+'
+                              ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/80'
+                              : activeSignal.aiGrade === 'A'
+                              ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border-blue-200 dark:border-blue-800/80'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {activeSignal.aiGrade === 'A+'
+                            ? 'A+ SNIPER'
+                            : activeSignal.aiGrade === 'A'
+                            ? 'A QUALIFIED'
+                            : 'QUANT SHORTLIST'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 font-mono tabular-nums">
+                        {activeSignal.sector} · RSI(14) {activeSignal.rsi14} · VWAP{' '}
+                        {fmtPts(activeSignal.vwap)} · Gates{' '}
+                        {activeSignal.gatesPassed ??
+                          (activeSignal.qualityGates?.filter((g) => g.passed).length ?? 0)}
+                        /6
+                        {activeSignal.signalTimeIST
+                          ? ` · Generated ${activeSignal.signalTimeIST}`
+                          : ''}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {onPaperTrade && (
+                        <button
+                          type="button"
+                          onClick={() => onPaperTrade(activeSignal.symbol)}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <Wallet className="w-3.5 h-3.5" />
+                          <span>Paper Trade</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onCreateAlert(activeSignal.symbol)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <BellPlus className="w-3.5 h-3.5" />
+                        <span>Set Alert</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+                    <div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Live Level</div>
+                      <div className="text-base font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                        {fmtPts(activeSignal.ltp)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Entry Level</div>
+                      <div className="text-base font-mono font-bold tabular-nums text-blue-700 dark:text-blue-400">
+                        {fmtPts(activeSignal.entryPrice)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Target 1</div>
+                      <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                        {fmtPts(activeSignal.targetPrice1)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Target 2</div>
+                      <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                        {fmtPts(activeSignal.targetPrice2)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Stop Loss</div>
+                      <div className="text-base font-mono font-bold tabular-nums text-red-600 dark:text-red-400">
+                        {fmtPts(activeSignal.stopLoss)}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* AI Committee Thesis & 6-Point Quality Gate Checklist */}
+                  {(activeSignal.aiThesis ||
+                    activeSignal.invalidationRule ||
+                    (activeSignal.qualityGates && activeSignal.qualityGates.length > 0)) && (
+                    <div className="space-y-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+                      {(activeSignal.aiThesis || activeSignal.invalidationRule) && (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                          {activeSignal.aiThesis && (
+                            <div className="space-y-1">
+                              <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                                AI Committee Thesis
+                              </div>
+                              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                                {activeSignal.aiThesis}
+                              </p>
+                            </div>
+                          )}
+                          {activeSignal.invalidationRule && (
+                            <div className="space-y-1 md:border-l md:border-slate-100 dark:md:border-slate-800 md:pl-4">
+                              <div className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                Early Invalidation Rule
+                              </div>
+                              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                                {activeSignal.invalidationRule}
+                              </p>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {activeSignal.qualityGates && activeSignal.qualityGates.length > 0 && (
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                            <span>6-Point Quality Gate Checklist</span>
+                            <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                              {activeSignal.gatesPassed ??
+                                activeSignal.qualityGates.filter((g) => g.passed).length}
+                              /{activeSignal.qualityGates.length} Passed
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-4 gap-y-2.5 pt-1">
+                            {activeSignal.qualityGates.map((gate) => (
+                              <div key={gate.key} className="flex items-start gap-2 text-xs">
+                                {gate.passed ? (
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                                ) : (
+                                  <XCircle className="w-3.5 h-3.5 text-red-500 dark:text-red-400 shrink-0 mt-0.5" />
+                                )}
+                                <div className="min-w-0">
+                                  <div className="font-medium text-slate-800 dark:text-slate-200 leading-tight">
+                                    {gate.label}
+                                  </div>
+                                  <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
+                                    {gate.detail}
+                                  </div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <PriceChart signal={activeSignal} />
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 pt-4 border-t border-slate-100 dark:border-slate-800">
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                        Multi-Timeframe (15m/1H/1D)
+                      </div>
+                      {activeSignal.mtf ? (
+                        <>
+                          <div className="text-xs font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                            {activeSignal.mtf.alignedCount}/3 Aligned
+                          </div>
+                          <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                            15m {activeSignal.mtf.tf15m.slice(0, 4)} · 1H{' '}
+                            {activeSignal.mtf.tf1h.slice(0, 4)} · 1D{' '}
+                            {activeSignal.mtf.tf1d.slice(0, 4)}
+                          </div>
+                        </>
+                      ) : (
+                        <div className="text-xs text-slate-500 dark:text-slate-400">Calculating</div>
+                      )}
+                    </div>
+
+                    <div className="space-y-1 sm:border-l sm:border-slate-100 dark:sm:border-slate-800 sm:pl-4">
+                      <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                        Options OI &amp; Strike Levels
+                      </div>
+                      {activeSignal.optionStructure ? (
+                        <>
+                          <div className="text-xs font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                            PCR {activeSignal.optionStructure.pcr.toFixed(2)} · Max Pain{' '}
+                            {activeSignal.optionStructure.maxPain.toLocaleString('en-IN')}
+                          </div>
+                          <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                            CW {activeSignal.optionStructure.callWall.toLocaleString('en-IN')} · PW{' '}
+                            {activeSignal.optionStructure.putWall.toLocaleString('en-IN')}
+                          </div>
+                        </>
+                      ) : (
+                        <div className="text-xs text-slate-500 dark:text-slate-400">Unavailable</div>
+                      )}
+                    </div>
+
+                    <div className="space-y-1 xl:border-l xl:border-slate-100 dark:xl:border-slate-800 xl:pl-4">
+                      <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                        Walk-Forward Backtest
+                      </div>
+                      {activeSignal.backtest ? (
+                        <>
+                          <div className="text-xs font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                            {activeSignal.backtest.winRatePct.toFixed(1)}% Win (
+                            {activeSignal.backtest.wins}W/{activeSignal.backtest.losses}L)
+                          </div>
+                          <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                            Avg {activeSignal.backtest.avgReturnR >= 0 ? '+' : ''}
+                            {activeSignal.backtest.avgReturnR.toFixed(2)}R · Weight{' '}
+                            {activeSignal.backtest.calibrationWeight.toFixed(2)}x
+                          </div>
+                        </>
+                      ) : (
+                        <div className="text-xs text-slate-500 dark:text-slate-400">Insufficient bars</div>
+                      )}
+                    </div>
+
+                    <div className="space-y-1 sm:border-l sm:border-slate-100 dark:sm:border-slate-800 sm:pl-4">
+                      <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                        Relative Strength vs. NIFTY 50
+                      </div>
+                      <div className="text-xs font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                        {activeSignal.sectorStatus ?? 'INLINE'} (
+                        {(activeSignal.sectorRelativeStrength ?? 0) >= 0 ? '+' : ''}
+                        {(activeSignal.sectorRelativeStrength ?? 0).toFixed(2)}%)
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {activeSignal.indexSegment
+                          ? SEGMENT_LABELS[activeSignal.indexSegment]
+                          : 'Index'}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                    <h4 className="font-display text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      Python Technical Indicators
+                    </h4>
+                    <ul className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1.5 text-xs text-slate-600 dark:text-slate-400">
+                      {activeSignal.technicalReasons.map((reason, idx) => (
+                        <li key={idx} className="leading-relaxed">
+                          · {reason}
+                        </li>
+                      ))}
+                      <li className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        · Pivot R1 {fmtPts(activeSignal.pivotR1)} · S1 {fmtPts(activeSignal.pivotS1)}
+                      </li>
+                    </ul>
+                  </div>
+
+                  <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
+                    <RiskCalculator signal={activeSignal} vixRegime={data.vixRegime} />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* AI & Quantitative Rejection Log */}
+          {(data.rejectedSetups || []).length > 0 && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+              <div className="px-4 sm:px-5 py-3 flex items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Filter className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
+                  <div className="min-w-0">
+                    <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      AI &amp; Quantitative Rejection Log ({data.rejectedSetups!.length})
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      Why scanned indices were disqualified instead of issued as forced trade calls
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowRejectedLog((v) => !v)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <span>{showRejectedLog ? 'Hide Log' : 'Show Log'}</span>
+                  {showRejectedLog ? (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </div>
+
+              {showRejectedLog && (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-800/40">
+                        <th className="py-2.5 px-4 font-medium">Index</th>
+                        <th className="py-2.5 px-3 font-medium">Bias</th>
+                        <th className="py-2.5 px-3 font-medium text-right">Spot Level</th>
+                        <th className="py-2.5 px-3 font-medium text-right">Score</th>
+                        <th className="py-2.5 px-3 font-medium text-right">Gates</th>
+                        <th className="py-2.5 px-3 font-medium">Filtered By</th>
+                        <th className="py-2.5 px-4 font-medium">Disqualification Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {data.rejectedSetups!.map((item) => (
+                        <tr
+                          key={`${item.symbol}-${item.stage}`}
+                          className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30"
+                        >
+                          <td className="py-2.5 px-4 whitespace-nowrap">
+                            <div className="font-semibold text-slate-900 dark:text-slate-100">
+                              {item.symbol}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {item.sector}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap font-mono font-semibold">
+                            <span
+                              className={
+                                item.direction === 'BUY'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-red-600 dark:text-red-400'
+                              }
+                            >
+                              {item.direction}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                            {fmtPts(item.ltp)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                            {item.score.toFixed(1)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                            {item.gatesPassed}/6
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <span
+                              className={`inline-block px-2 py-0.5 text-[11px] font-mono font-semibold rounded border ${
+                                item.stage === 'AI_COMMITTEE'
+                                  ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800/80'
+                                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              {item.stage === 'AI_COMMITTEE' ? 'AI Committee' : 'Quant Gate'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-4 text-slate-600 dark:text-slate-400 min-w-[240px]">
+                            {item.reason}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Live Index Market Quotes Watchlist (Data only — no unapproved trade calls) */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
                 <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Indices Live Price &amp; Recommendation Matrix ({filteredSignals.length})
+                  Scanned Indian Indices Live Watchlist ({filteredQuotes.length})
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Live spot levels and technical BUY/SELL levels across NIFTY 50, SENSEX, BANK NIFTY &amp; sectoral indices
+                  Real-time spot levels across NIFTY 50, SENSEX, BANK NIFTY &amp; sectoral indices · Trade setups are issued above only when qualified
                 </p>
               </div>
               <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -932,70 +1310,41 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs font-semibold text-slate-600 dark:text-slate-400">
                     <th className="py-3 px-4">Index &amp; Segment</th>
-                    <th className="py-3 px-3">Call</th>
-                    <th className="py-3 px-3">Signal Time</th>
-                    <th className="py-3 px-3 text-right">Live Level</th>
+                    <th className="py-3 px-3 text-right">Spot Level</th>
                     <th className="py-3 px-3 text-right">Day %</th>
-                    <th className="py-3 px-3 text-right">Entry</th>
-                    <th className="py-3 px-3 text-right">Target 1</th>
-                    <th className="py-3 px-3 text-right">Target 2</th>
-                    <th className="py-3 px-3 text-right">Stop Loss</th>
+                    <th className="py-3 px-3 text-right">Day Low / High</th>
+                    <th className="py-3 px-3 text-right">VWAP</th>
                     <th className="py-3 px-3 text-right">RSI(14)</th>
+                    <th className="py-3 px-3">Gate Status</th>
                     <th className="py-3 px-4 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
-                  {filteredSignals.map((sig) => {
-                    const q = quoteMap.get(sig.symbol);
-                    const chgPct = q?.changePct ?? 0;
-                    const up = chgPct >= 0;
-                    const isBuy = sig.direction === 'BUY';
-                    const segName = sig.indexSegment ? SEGMENT_LABELS[sig.indexSegment] : 'Index';
+                  {filteredQuotes.map((q) => {
+                    const up = q.changePct >= 0;
+                    const segName = q.indexSegment ? SEGMENT_LABELS[q.indexSegment] : 'Index';
+                    const qualifiedSig = signalBySymbol.get(q.symbol);
+                    const rejectedItem = rejectionBySymbol.get(q.symbol);
 
                     return (
                       <tr
-                        key={`row-${sig.symbol}`}
+                        key={`quote-${q.symbol}`}
                         className={`transition-colors ${
-                          activeSignal?.symbol === sig.symbol
+                          activeSignal?.symbol === q.symbol
                             ? 'bg-slate-50 dark:bg-slate-800/60'
                             : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
                         }`}
                       >
                         <td className="py-3 px-4">
-                          <button
-                            type="button"
-                            onClick={() => handleInspect(sig.symbol)}
-                            className="text-left cursor-pointer group"
-                          >
-                            <div className="font-display font-semibold text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400">
-                              {sig.symbol}
-                            </div>
-                            <div className="text-xs text-slate-500 dark:text-slate-400">
-                              {sig.name} · {segName}
-                            </div>
-                          </button>
-                        </td>
-                        <td className="py-3 px-3 whitespace-nowrap">
-                          <span
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono font-semibold rounded border ${
-                              isBuy
-                                ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/80'
-                                : 'bg-red-50 dark:bg-red-950/60 text-red-800 dark:text-red-300 border-red-200 dark:border-red-800/80'
-                            }`}
-                          >
-                            {isBuy ? (
-                              <ArrowUpRight className="w-3 h-3" />
-                            ) : (
-                              <ArrowDownRight className="w-3 h-3" />
-                            )}
-                            {sig.direction}
-                          </span>
-                        </td>
-                        <td className="py-3 px-3 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                          {sig.signalTimeIST || '—'}
+                          <div className="font-display font-semibold text-slate-900 dark:text-slate-100">
+                            {q.symbol}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400">
+                            {q.name} · {segName}
+                          </div>
                         </td>
                         <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                          {fmtPts(sig.ltp)}
+                          {fmtPts(q.ltp)}
                         </td>
                         <td
                           className={`py-3 px-3 text-right font-mono font-semibold tabular-nums ${
@@ -1005,35 +1354,59 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                           }`}
                         >
                           {up ? '+' : ''}
-                          {chgPct.toFixed(2)}%
+                          {q.changePct.toFixed(2)}%
                         </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-blue-700 dark:text-blue-400">
-                          {fmtPts(sig.entryPrice)}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-                          {fmtPts(sig.targetPrice1)}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-                          {fmtPts(sig.targetPrice2)}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-red-600 dark:text-red-400">
-                          {fmtPts(sig.stopLoss)}
+                        <td className="py-3 px-3 text-right font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                          {fmtPts(q.low)} / {fmtPts(q.high)}
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                          {sig.rsi14.toFixed(1)}
+                          {fmtPts(q.vwap)}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                          {q.rsi14.toFixed(1)}
+                        </td>
+                        <td className="py-3 px-3 whitespace-nowrap">
+                          {qualifiedSig ? (
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono font-semibold rounded border ${
+                                qualifiedSig.direction === 'BUY'
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/80'
+                                  : 'bg-red-50 dark:bg-red-950/60 text-red-800 dark:text-red-300 border-red-200 dark:border-red-800/80'
+                              }`}
+                            >
+                              {qualifiedSig.aiGrade === 'A+'
+                                ? 'A+ '
+                                : qualifiedSig.aiGrade === 'A'
+                                ? 'A '
+                                : ''}
+                              {qualifiedSig.direction} Qualified
+                            </span>
+                          ) : rejectedItem ? (
+                            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                              {rejectedItem.stage === 'AI_COMMITTEE'
+                                ? `AI Rejected (${rejectedItem.gatesPassed}/6)`
+                                : `Quant Filtered (${rejectedItem.gatesPassed}/6)`}
+                            </span>
+                          ) : (
+                            <span className="text-[11px] font-mono text-slate-400 dark:text-slate-500">
+                              Stand Aside
+                            </span>
+                          )}
                         </td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
+                            {qualifiedSig && (
+                              <button
+                                type="button"
+                                onClick={() => handleInspect(q.symbol)}
+                                className="px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 bg-white dark:bg-slate-950 border border-blue-200 dark:border-blue-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-lg transition-colors cursor-pointer"
+                              >
+                                Inspect
+                              </button>
+                            )}
                             <button
                               type="button"
-                              onClick={() => handleInspect(sig.symbol)}
-                              className="px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
-                            >
-                              Chart
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onCreateAlert(sig.symbol)}
+                              onClick={() => onCreateAlert(q.symbol)}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
                             >
                               <BellPlus className="w-3.5 h-3.5" />

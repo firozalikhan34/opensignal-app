@@ -1583,8 +1583,26 @@ def analyze_stock(item, intraday_data, hourly_data, daily_data, vix_regime, brok
     latest_vol = candles[active_vol_idx]["volume"]
     prior_start = max(0, active_vol_idx - 20)
     vols = [c["volume"] for c in candles[prior_start:active_vol_idx] if c["volume"] > 0]
-    avg_vol = statistics.mean(vols) if vols else max(latest_vol, 1)
-    vol_surge = round(latest_vol / avg_vol, 2) if (avg_vol > 0 and latest_vol > 0) else 1.0
+    if vols and latest_vol > 0:
+        avg_vol = statistics.mean(vols)
+        vol_surge = round(latest_vol / avg_vol, 2) if avg_vol > 0 else 1.0
+    else:
+        # Spot index feeds (e.g. ^NSEI, ^BSESN) often omit cash volume; measure latest active bar range vs 20-bar average
+        active_rng_idx = len(candles) - 1
+        if (candles[active_rng_idx]["high"] - candles[active_rng_idx]["low"]) <= 0.05:
+            for idx in range(len(candles) - 2, max(-1, len(candles) - 6), -1):
+                if (candles[idx]["high"] - candles[idx]["low"]) > 0.05:
+                    active_rng_idx = idx
+                    break
+        rng_start = max(0, active_rng_idx - 20)
+        ranges = [
+            (c["high"] - c["low"])
+            for c in candles[rng_start:active_rng_idx]
+            if (c["high"] - c["low"]) > 0.05
+        ]
+        avg_rng = statistics.mean(ranges) if ranges else 1.0
+        cur_rng = max(candles[active_rng_idx]["high"] - candles[active_rng_idx]["low"], 0.01)
+        vol_surge = round(cur_rng / avg_rng, 2) if avg_rng > 0 else 1.0
 
     day_high = broker_quote["high"] if broker_quote else max(c["high"] for c in candles[-18:])
     day_low = broker_quote["low"] if broker_quote else min(c["low"] for c in candles[-18:])
@@ -1938,6 +1956,143 @@ def evaluate_open_signals_against_candles(open_signals, candles_by_symbol):
     return resolutions
 
 
+def evaluate_quality_gates(setup, rs_label="NIFTY", vol_label="Volume ≥ 1.15x", vol_unit="20-bar avg"):
+    direction = setup.get("direction", "BUY")
+    mtf_obj = setup.get("mtf") or {}
+    aligned = int(mtf_obj.get("alignedCount") or 0)
+    score = float(setup.get("score") or 0.0)
+    vol_surge = float(setup.get("volSurge") or 0.0)
+    sec_status = setup.get("sectorStatus") or "INLINE"
+    sec_rs = float(setup.get("sectorRelativeStrength") or 0.0)
+    bt = setup.get("backtest") or {}
+    bt_win = float(bt.get("winRatePct") or 0.0)
+    bt_avg_r = float(bt.get("avgReturnR") or 0.0)
+    opt = setup.get("optionStructure") or {}
+    cw = float(opt.get("callWall") or 0.0)
+    pw = float(opt.get("putWall") or 0.0)
+    entry = float(setup.get("entryPrice") or 0.0)
+    t1 = float(setup.get("targetPrice1") or 0.0)
+    sl = float(setup.get("stopLoss") or 0.0)
+    rr_val = abs(t1 - entry) / max(abs(entry - sl), 0.01)
+
+    g1_pass = aligned == 3
+    g2_pass = score >= 8.0
+    g3_pass = vol_surge >= 1.15
+    g4_pass = (
+        (direction == "BUY" and sec_status != "LAGGING" and sec_rs >= -0.05)
+        or (direction == "SELL" and sec_status != "LEADING" and sec_rs <= 0.05)
+    )
+    g5_pass = bt_win >= 52.0 and bt_avg_r > 0.0
+    oi_clear = (
+        (cw >= t1 * 0.994 or cw <= 0.0)
+        if direction == "BUY"
+        else (pw <= t1 * 1.006 or pw <= 0.0)
+    )
+    g6_pass = rr_val >= 1.5 and oi_clear
+
+    gates = [
+        {
+            "key": "mtf_aligned",
+            "label": "3/3 MTF Trend",
+            "passed": g1_pass,
+            "detail": f"{aligned}/3 TF ({mtf_obj.get('tf15m', '-')[:4]}/{mtf_obj.get('tf1h', '-')[:4]}/{mtf_obj.get('tf1d', '-')[:4]})",
+        },
+        {
+            "key": "momentum_score",
+            "label": "Quant Score ≥ 8.0",
+            "passed": g2_pass,
+            "detail": f"Score {score:.2f}",
+        },
+        {
+            "key": "volume_surge",
+            "label": vol_label,
+            "passed": g3_pass,
+            "detail": f"{vol_surge:.2f}x {vol_unit}",
+        },
+        {
+            "key": "sector_aligned",
+            "label": "Sector Tailwind",
+            "passed": g4_pass,
+            "detail": f"{sec_status} ({sec_rs:+.2f}% vs {rs_label})",
+        },
+        {
+            "key": "backtest_edge",
+            "label": "Backtest Edge",
+            "passed": g5_pass,
+            "detail": f"{bt_win:.0f}% Win · {bt_avg_r:+.2f}R avg",
+        },
+        {
+            "key": "rr_oi_room",
+            "label": "OI Wall & R:R Room",
+            "passed": g6_pass,
+            "detail": (
+                f"1:{rr_val:.1f} · Clear of {'CW' if direction == 'BUY' else 'PW'}"
+                if oi_clear
+                else f"Blocked by {'Call' if direction == 'BUY' else 'Put'} Wall ₹{int(cw if direction == 'BUY' else pw)}"
+            ),
+        },
+    ]
+    passed_count = sum(1 for g in gates if g["passed"])
+    setup["qualityGates"] = gates
+    setup["gatesPassed"] = passed_count
+    return gates, passed_count, (g2_pass and g6_pass and passed_count >= 4)
+
+
+def select_qualified_shortlist(analyzed, locked_inputs):
+    analyzed_by_sym = {a["symbol"]: a for a in analyzed}
+    shortlist_candidates = []
+    shortlisted_syms = set()
+
+    for item in (locked_inputs or []):
+        sym = item.get("symbol")
+        direction = item.get("direction")
+        a = analyzed_by_sym.get(sym)
+        if not a or sym in shortlisted_syms:
+            continue
+        chosen = a["buySetup"] if direction == "BUY" else a["sellSetup"]
+        shortlist_candidates.append(chosen)
+        shortlisted_syms.add(sym)
+
+    ranked_primaries = sorted(
+        [a["buySetup"] if a["primaryDirection"] == "BUY" else a["sellSetup"] for a in analyzed],
+        key=lambda s: (int(s.get("gatesPassed") or 0), float(s.get("score") or 0.0)),
+        reverse=True,
+    )
+
+    for cand in ranked_primaries:
+        if cand["symbol"] in shortlisted_syms:
+            continue
+        gates = cand.get("qualityGates") or []
+        g_map = {g["key"]: g["passed"] for g in gates}
+        passed_cnt = int(cand.get("gatesPassed") or 0)
+        if passed_cnt >= 4 and g_map.get("momentum_score") and g_map.get("rr_oi_room"):
+            shortlist_candidates.append(cand)
+            shortlisted_syms.add(cand["symbol"])
+
+    quant_rejections = []
+    for cand in ranked_primaries:
+        if cand["symbol"] in shortlisted_syms:
+            continue
+        failed = [
+            f"{g['label']} ({g['detail']})"
+            for g in (cand.get("qualityGates") or [])
+            if not g.get("passed")
+        ]
+        quant_rejections.append({
+            "symbol": cand["symbol"],
+            "name": cand["name"],
+            "sector": cand["sector"],
+            "direction": cand["direction"],
+            "ltp": cand["ltp"],
+            "score": cand["score"],
+            "gatesPassed": int(cand.get("gatesPassed") or 0),
+            "stage": "QUANT_GATE",
+            "reason": " · ".join(failed[:3]) if failed else "Did not pass Stage-1 quality thresholds",
+        })
+
+    return shortlist_candidates, quant_rejections
+
+
 def handle_fetch_and_analyze(payload):
     brokers = payload.get("brokers") or {}
     alerts = payload.get("alerts") or []
@@ -2029,88 +2184,6 @@ def handle_fetch_and_analyze(payload):
 
     sector_rotation.sort(key=lambda s: s["relativeStrength"], reverse=True)
 
-    # Apply sector relative strength alignment & 6-point Institutional Quality Gates
-    def evaluate_quality_gates(setup):
-        direction = setup.get("direction", "BUY")
-        mtf_obj = setup.get("mtf") or {}
-        aligned = int(mtf_obj.get("alignedCount") or 0)
-        score = float(setup.get("score") or 0.0)
-        vol_surge = float(setup.get("volSurge") or 0.0)
-        sec_status = setup.get("sectorStatus") or "INLINE"
-        sec_rs = float(setup.get("sectorRelativeStrength") or 0.0)
-        bt = setup.get("backtest") or {}
-        bt_win = float(bt.get("winRatePct") or 0.0)
-        bt_avg_r = float(bt.get("avgReturnR") or 0.0)
-        opt = setup.get("optionStructure") or {}
-        cw = float(opt.get("callWall") or 0.0)
-        pw = float(opt.get("putWall") or 0.0)
-        entry = float(setup.get("entryPrice") or 0.0)
-        t1 = float(setup.get("targetPrice1") or 0.0)
-        sl = float(setup.get("stopLoss") or 0.0)
-        rr_val = abs(t1 - entry) / max(abs(entry - sl), 0.01)
-
-        g1_pass = aligned == 3
-        g2_pass = score >= 8.0
-        g3_pass = vol_surge >= 1.15
-        g4_pass = (
-            (direction == "BUY" and sec_status != "LAGGING" and sec_rs >= -0.05)
-            or (direction == "SELL" and sec_status != "LEADING" and sec_rs <= 0.05)
-        )
-        g5_pass = bt_win >= 52.0 and bt_avg_r > 0.0
-        oi_clear = (
-            (cw >= t1 * 0.994 or cw <= 0.0)
-            if direction == "BUY"
-            else (pw <= t1 * 1.006 or pw <= 0.0)
-        )
-        g6_pass = rr_val >= 1.5 and oi_clear
-
-        gates = [
-            {
-                "key": "mtf_aligned",
-                "label": "3/3 MTF Trend",
-                "passed": g1_pass,
-                "detail": f"{aligned}/3 TF ({mtf_obj.get('tf15m', '-')[:4]}/{mtf_obj.get('tf1h', '-')[:4]}/{mtf_obj.get('tf1d', '-')[:4]})",
-            },
-            {
-                "key": "momentum_score",
-                "label": "Quant Score ≥ 8.0",
-                "passed": g2_pass,
-                "detail": f"Score {score:.2f}",
-            },
-            {
-                "key": "volume_surge",
-                "label": "Volume ≥ 1.15x",
-                "passed": g3_pass,
-                "detail": f"{vol_surge:.2f}x 20-bar avg",
-            },
-            {
-                "key": "sector_aligned",
-                "label": "Sector Tailwind",
-                "passed": g4_pass,
-                "detail": f"{sec_status} ({sec_rs:+.2f}% vs NIFTY)",
-            },
-            {
-                "key": "backtest_edge",
-                "label": "Backtest Edge",
-                "passed": g5_pass,
-                "detail": f"{bt_win:.0f}% Win · {bt_avg_r:+.2f}R avg",
-            },
-            {
-                "key": "rr_oi_room",
-                "label": "OI Wall & R:R Room",
-                "passed": g6_pass,
-                "detail": (
-                    f"1:{rr_val:.1f} · Clear of {'CW' if direction == 'BUY' else 'PW'}"
-                    if oi_clear
-                    else f"Blocked by {'Call' if direction == 'BUY' else 'Put'} Wall ₹{int(cw if direction == 'BUY' else pw)}"
-                ),
-            },
-        ]
-        passed_count = sum(1 for g in gates if g["passed"])
-        setup["qualityGates"] = gates
-        setup["gatesPassed"] = passed_count
-        return gates, passed_count, (g2_pass and g6_pass and passed_count >= 4)
-
     for a in analyzed:
         sec_info = sector_lookup.get(a["sector"])
         for key in ("buySetup", "sellSetup"):
@@ -2128,58 +2201,9 @@ def handle_fetch_and_analyze(payload):
     quotes_map = {q["symbol"]: q for q in quotes}
 
     # Preserve locked qualified setups for today, then pass all quantitative gate-passing candidates (no min/max cap) for AI Committee review
-    analyzed_by_sym = {a["symbol"]: a for a in analyzed}
-    locked_inputs = payload.get("lockedSignals") or []
-    shortlist_candidates = []
-    shortlisted_syms = set()
-
-    for item in locked_inputs:
-        sym = item.get("symbol")
-        direction = item.get("direction")
-        a = analyzed_by_sym.get(sym)
-        if not a or sym in shortlisted_syms:
-            continue
-        chosen = a["buySetup"] if direction == "BUY" else a["sellSetup"]
-        shortlist_candidates.append(chosen)
-        shortlisted_syms.add(sym)
-
-    ranked_primaries = sorted(
-        [a["buySetup"] if a["primaryDirection"] == "BUY" else a["sellSetup"] for a in analyzed],
-        key=lambda s: (int(s.get("gatesPassed") or 0), float(s.get("score") or 0.0)),
-        reverse=True,
+    shortlist_candidates, quant_rejections = select_qualified_shortlist(
+        analyzed, payload.get("lockedSignals") or []
     )
-
-    for cand in ranked_primaries:
-        if cand["symbol"] in shortlisted_syms:
-            continue
-        gates = cand.get("qualityGates") or []
-        g_map = {g["key"]: g["passed"] for g in gates}
-        passed_cnt = int(cand.get("gatesPassed") or 0)
-        if passed_cnt >= 4 and g_map.get("momentum_score") and g_map.get("rr_oi_room"):
-            shortlist_candidates.append(cand)
-            shortlisted_syms.add(cand["symbol"])
-
-    # Quantitative rejections log for complete transparency
-    quant_rejections = []
-    for cand in ranked_primaries:
-        if cand["symbol"] in shortlisted_syms:
-            continue
-        failed = [
-            f"{g['label']} ({g['detail']})"
-            for g in (cand.get("qualityGates") or [])
-            if not g.get("passed")
-        ]
-        quant_rejections.append({
-            "symbol": cand["symbol"],
-            "name": cand["name"],
-            "sector": cand["sector"],
-            "direction": cand["direction"],
-            "ltp": cand["ltp"],
-            "score": cand["score"],
-            "gatesPassed": int(cand.get("gatesPassed") or 0),
-            "stage": "QUANT_GATE",
-            "reason": " · ".join(failed[:3]) if failed else "Did not pass Stage-1 quality thresholds",
-        })
 
     # Stage-1 passes all qualified candidates directly to AI Committee without any hardcoded min/max count
     top_intraday = shortlist_candidates
@@ -2572,81 +2596,25 @@ def handle_fetch_msc(payload):
     yahoo_hits = sum(1 for r in results if r[1])
     data_source = "NSE & MCX Live Feed" if yahoo_hits >= 4 else "Cached Market Baseline"
 
-    # Relative strength vs median change across the MSC basket
+    # Relative strength vs median change across the MSC basket + 6-point Institutional Quality Gates
     median_chg = statistics.median([a["quote"]["changePct"] for a in analyzed]) if analyzed else 0.0
     for a in analyzed:
         rs = round(a["quote"]["changePct"] - median_chg, 2)
         status = "LEADING" if rs > 0.25 else "LAGGING" if rs < -0.25 else "INLINE"
         for key in ("buySetup", "sellSetup"):
-            a[key]["sectorRelativeStrength"] = rs
-            a[key]["sectorStatus"] = status
+            setup = a[key]
+            setup["sectorRelativeStrength"] = rs
+            setup["sectorStatus"] = status
+            if setup["direction"] == "BUY" and status == "LEADING":
+                setup["score"] = round(setup["score"] + 1.1, 2)
+            elif setup["direction"] == "SELL" and status == "LAGGING":
+                setup["score"] = round(setup["score"] + 1.1, 2)
+            evaluate_quality_gates(setup, rs_label="MSC Median")
 
-    # Ensure at least 10 BUY and 10 SELL non-overlapping setups across the 25 MSC stocks,
-    # while respecting previously locked directions for today.
-    locked_msc_map = {
-        item.get("symbol"): item.get("direction")
-        for item in (payload.get("lockedSignals") or [])
-        if item.get("symbol") in {a["symbol"] for a in analyzed}
-    }
-    chosen_by_sym = {}
-    buy_syms = set()
-    sell_syms = set()
-
-    for a in analyzed:
-        sym = a["symbol"]
-        if sym in locked_msc_map:
-            if locked_msc_map[sym] == "BUY":
-                chosen_by_sym[sym] = a["buySetup"]
-                buy_syms.add(sym)
-            elif locked_msc_map[sym] == "SELL":
-                chosen_by_sym[sym] = a["sellSetup"]
-                sell_syms.add(sym)
-
-    primary_buys = sorted(
-        [a for a in analyzed if a["primaryDirection"] == "BUY"],
-        key=lambda x: x["buySetup"]["score"],
-        reverse=True,
+    # Stage-1 Gatekeeper: forward only qualified MSC setups (no 10+10 bulk quota, no fixed min/max cap)
+    shortlist_candidates, quant_rejections = select_qualified_shortlist(
+        analyzed, payload.get("lockedSignals") or []
     )
-    primary_sells = sorted(
-        [a for a in analyzed if a["primaryDirection"] == "SELL"],
-        key=lambda x: x["sellSetup"]["score"],
-        reverse=True,
-    )
-
-    for a in primary_buys:
-        if len(buy_syms) >= 10:
-            break
-        if a["symbol"] not in chosen_by_sym:
-            chosen_by_sym[a["symbol"]] = a["buySetup"]
-            buy_syms.add(a["symbol"])
-    for a in primary_sells:
-        if len(sell_syms) >= 10:
-            break
-        if a["symbol"] not in chosen_by_sym:
-            chosen_by_sym[a["symbol"]] = a["sellSetup"]
-            sell_syms.add(a["symbol"])
-
-    if len(buy_syms) < 10:
-        for a in sorted(analyzed, key=lambda x: x["buySetup"]["score"], reverse=True):
-            if len(buy_syms) >= 10:
-                break
-            if a["symbol"] not in chosen_by_sym:
-                chosen_by_sym[a["symbol"]] = a["buySetup"]
-                buy_syms.add(a["symbol"])
-
-    if len(sell_syms) < 10:
-        for a in sorted(analyzed, key=lambda x: x["sellSetup"]["score"], reverse=True):
-            if len(sell_syms) >= 10:
-                break
-            if a["symbol"] not in chosen_by_sym:
-                chosen_by_sym[a["symbol"]] = a["sellSetup"]
-                sell_syms.add(a["symbol"])
-
-    for a in analyzed:
-        if a["symbol"] not in chosen_by_sym:
-            chosen_by_sym[a["symbol"]] = a["intraday"]
-
-    all_signals = sorted(chosen_by_sym.values(), key=lambda x: x["score"], reverse=True)
     quotes = [a["quote"] for a in analyzed]
 
     return {
@@ -2656,7 +2624,10 @@ def handle_fetch_msc(payload):
         "vixRegime": vix_regime,
         "benchmarks": benchmarks,
         "quotes": quotes,
-        "signals": all_signals,
+        "signals": shortlist_candidates,
+        "shortlistCandidates": shortlist_candidates,
+        "quantRejections": quant_rejections,
+        "totalScanned": len(analyzed),
     }
 
 
@@ -2806,29 +2777,26 @@ def handle_fetch_indices(payload):
     for a in analyzed:
         rs = round(a["quote"]["changePct"] - nifty_chg, 2)
         status = "LEADING" if rs > 0.15 else "LAGGING" if rs < -0.15 else "INLINE"
+        has_vol = float(a["quote"].get("volume") or 0.0) > 0
+        vol_lbl = "Volume ≥ 1.15x" if has_vol else "Range Exp ≥ 1.15x"
+        vol_u = "20-bar avg" if has_vol else "20-bar range"
         for key in ("buySetup", "sellSetup"):
-            a[key]["sectorRelativeStrength"] = rs
-            a[key]["sectorStatus"] = status
+            setup = a[key]
+            setup["sectorRelativeStrength"] = rs
+            setup["sectorStatus"] = status
+            if setup["direction"] == "BUY" and status == "LEADING":
+                setup["score"] = round(setup["score"] + 1.1, 2)
+            elif setup["direction"] == "SELL" and status == "LAGGING":
+                setup["score"] = round(setup["score"] + 1.1, 2)
+            evaluate_quality_gates(setup, rs_label="NIFTY", vol_label=vol_lbl, vol_unit=vol_u)
 
-    # Core indices (NIFTY 50, SENSEX, BANK NIFTY) appear first, respecting any locked directions for today
-    locked_idx_map = {
-        item.get("symbol"): item.get("direction")
-        for item in (payload.get("lockedSignals") or [])
-        if item.get("symbol")
-    }
-    picked_idx_signals = []
-    for a in analyzed:
-        ldir = locked_idx_map.get(a["symbol"])
-        if ldir == "BUY":
-            picked_idx_signals.append(a["buySetup"])
-        elif ldir == "SELL":
-            picked_idx_signals.append(a["sellSetup"])
-        else:
-            picked_idx_signals.append(a["intraday"])
-
-    all_signals = sorted(
-        picked_idx_signals,
-        key=lambda s: (0 if s.get("indexSegment") == "CORE" else 1, -s["score"]),
+    # Stage-1 Gatekeeper: forward only qualified Index setups (no bulk 12-index trade dump, no hardcoded min/max cap)
+    shortlist_candidates, quant_rejections = select_qualified_shortlist(
+        analyzed, payload.get("lockedSignals") or []
+    )
+    shortlist_candidates = sorted(
+        shortlist_candidates,
+        key=lambda s: (0 if s.get("indexSegment") == "CORE" else 1, -int(s.get("gatesPassed") or 0), -float(s.get("score") or 0.0)),
     )
     quotes = [a["quote"] for a in analyzed]
 
@@ -2839,7 +2807,10 @@ def handle_fetch_indices(payload):
         "vixRegime": vix_regime,
         "benchmarks": benchmarks,
         "quotes": quotes,
-        "signals": all_signals,
+        "signals": shortlist_candidates,
+        "shortlistCandidates": shortlist_candidates,
+        "quantRejections": quant_rejections,
+        "totalScanned": len(analyzed),
     }
 
 

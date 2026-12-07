@@ -303,6 +303,15 @@ export interface MscSignal extends IntradaySignal {
   mscSegment?: MscSegment;
 }
 
+export interface CommitteeSummary {
+  mode: 'AI_AND_QUANT' | 'QUANT_ONLY';
+  totalScanned: number;
+  shortlistedCount: number;
+  approvedCount: number;
+  standAside: boolean;
+  verdict: string;
+}
+
 export interface MscDashboardPayload {
   generatedAt: string;
   dataSource: string;
@@ -310,6 +319,10 @@ export interface MscDashboardPayload {
   benchmarks: MscBenchmark[];
   quotes: MscQuote[];
   signals: MscSignal[];
+  rejectedSetups?: RejectedSetupItem[];
+  committeeSummary?: CommitteeSummary;
+  briefError?: string | null;
+  researchRunning?: boolean;
 }
 
 export type IndexSegment = 'CORE' | 'FNO_BROAD' | 'SECTORAL';
@@ -329,6 +342,10 @@ export interface IndicesDashboardPayload {
   benchmarks: IndexQuote[];
   quotes: IndexMarketQuote[];
   signals: IndexSignal[];
+  rejectedSetups?: RejectedSetupItem[];
+  committeeSummary?: CommitteeSummary;
+  briefError?: string | null;
+  researchRunning?: boolean;
 }
 
 export interface DashboardPayload {
@@ -342,14 +359,7 @@ export interface DashboardPayload {
   quotes: MarketQuote[];
   intradaySignals: IntradaySignal[];
   rejectedSetups?: RejectedSetupItem[];
-  committeeSummary?: {
-    mode: 'AI_AND_QUANT' | 'QUANT_ONLY';
-    totalScanned: number;
-    shortlistedCount: number;
-    approvedCount: number;
-    standAside: boolean;
-    verdict: string;
-  };
+  committeeSummary?: CommitteeSummary;
   longTermPicks: LongTermPick[];
   morningBrief: MorningBrief | null;
   briefError: string | null;

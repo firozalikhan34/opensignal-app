@@ -1,5 +1,5 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import type { GroundingSource, MorningBrief } from './storage.ts';
+import type { DeskCommitteeReview, GroundingSource, MorningBrief } from './storage.ts';
 
 export interface SignalSummaryInput {
   symbol: string;
@@ -465,6 +465,238 @@ ${ltList}`;
     const formatted = formatGeminiError(err);
     return {
       brief: null,
+      error: formatted.message,
+      isRateLimited: formatted.isRateLimited,
+    };
+  }
+}
+
+export async function generateDeskCommitteeReview(
+  deskTitle: string,
+  deskScopeNote: string,
+  shortlistCandidates: SignalSummaryInput[],
+  benchmarks: IndexSummaryInput[] = [],
+  marketNews: MarketNewsInput[] = [],
+  vixRegime?: VixInput
+): Promise<{
+  review: DeskCommitteeReview | null;
+  error: string | null;
+  isRateLimited?: boolean;
+}> {
+  if (shortlistCandidates.length === 0) {
+    return {
+      review: {
+        marketBias: 'NEUTRAL_VOLATILE',
+        standAside: true,
+        committeeVerdict: `Stand aside on ${deskTitle}: zero instruments cleared the Stage-1 quantitative quality gates.`,
+        approvedSetups: [],
+        rejectedByAi: [],
+        generatedAt: new Date().toISOString(),
+        engineStatus: 'python_technical_only',
+      },
+      error: null,
+      isRateLimited: false,
+    };
+  }
+
+  const ai = getAiClient();
+  if (!ai) {
+    return {
+      review: null,
+      error:
+        'GEMINI_API_KEY is not configured in Settings > Secrets. Quantitative quality gates remain active.',
+      isRateLimited: false,
+    };
+  }
+
+  const benchmarkLine = benchmarks
+    .map(
+      (b) =>
+        `${b.label}: ${b.ltp.toLocaleString('en-IN')} (${b.changePct >= 0 ? '+' : ''}${b.changePct}%)`
+    )
+    .join(' | ');
+
+  const newsBlock =
+    marketNews.length > 0
+      ? marketNews
+          .slice(0, 8)
+          .map((n, idx) => `${idx + 1}. [${n.source}] ${n.title}`)
+          .join('\n')
+      : 'No live RSS headlines available; evaluate strictly using quantitative gates, benchmark tone, and VIX regime.';
+
+  const candidateList = shortlistCandidates
+    .map(
+      (s) =>
+        `${s.symbol} (${s.name}, ${s.sector}) — Side: ${s.direction}${
+          s.isLockedToday ? ' [ALREADY_LOCKED_TODAY]' : ''
+        }, Score: ${s.score}, Gates: ${s.gatesPassed}/6${
+          s.failedGates.length ? ` (Missed: ${s.failedGates.join(', ')})` : ''
+        }, LTP: ${s.ltp}, Entry: ${s.entryPrice}, T1: ${s.targetPrice1}, SL: ${
+          s.stopLoss
+        }, R:R ${s.riskRewardRatio}, RSI14: ${s.rsi14}, MACD Hist: ${
+          s.macdHist
+        }, VWAP: ${s.vwap}, Participation/Vol: ${s.volSurge}x, MTF: ${
+          s.mtfAligned ?? 0
+        }/3, PCR: ${s.pcr ?? 1.0}, CallWall: ${s.callWall ?? 0}, PutWall: ${
+          s.putWall ?? 0
+        }, Backtest Win: ${s.backtestWinRate ?? 55}%, RS Status: ${
+          s.sectorStatus ?? 'INLINE'
+        } (${(s.sectorRelativeStrength ?? 0) >= 0 ? '+' : ''}${
+          s.sectorRelativeStrength ?? 0
+        }%)`
+    )
+    .join('\n');
+
+  const prompt = `You are the Chief Risk Committee for the ${deskTitle} desk (${deskScopeNote}).
+Your mandate is QUALITY OVER QUANTITY — NEVER issue bulk consecutive trades ("ek ke bad ek trade nhi"). There is NO fixed minimum or maximum number of setups. Decide purely on setup structure, multi-timeframe alignment, VIX regime, options walls, backtest edge, and macro/news risks how many setups (0, 1, 2, 4, or more) genuinely qualify today.
+
+Rules:
+1. Review every candidate in the Stage-1 Quantitative Shortlist below. Approve ONLY setups with clear institutional edge — there is NO upper limit and NO minimum quota (set standAside=true and approvedSetups=[] if zero qualify).
+2. Never invent symbols outside the Quantitative Shortlist below.
+3. Any candidate marked [ALREADY_LOCKED_TODAY] should stay in approvedSetups unless an acute HIGH_EVENT_RISK shock occurred.
+4. Reject correlated/redundant noise or weak setups: e.g., overhead Call Wall / Put Wall too close to Target 1, negative backtest edge, counter-trend drag, low participation, or overextended chasing.
+5. For every approved setup, assign grade A+ or A, a concise 2-sentence institutional thesis, and a concrete invalidationRule.
+6. For every rejected candidate from the shortlist, give a concise institutional disqualification reason.
+
+Benchmarks:
+${benchmarkLine || 'Live Indian benchmarks'}
+
+India VIX Regime:
+${vixRegime ? `VIX ${vixRegime.value} (${vixRegime.regime}) — ${vixRegime.advisory}` : 'Normal Volatility'}
+
+Market News Headlines:
+${newsBlock}
+
+Stage-1 Quantitative Shortlist (${shortlistCandidates.length} candidates):
+${candidateList}`;
+
+  try {
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        systemInstruction: `Act as a strict institutional risk committee for ${deskTitle}. Eliminate bulk/low-conviction trades and approve only truly qualified setups with zero fixed quota.`,
+        responseMimeType: 'application/json',
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            marketBias: { type: Type.STRING },
+            standAside: { type: Type.BOOLEAN },
+            committeeVerdict: { type: Type.STRING },
+            approvedSetups: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  symbol: { type: Type.STRING },
+                  grade: { type: Type.STRING },
+                  thesis: { type: Type.STRING },
+                  invalidationRule: { type: Type.STRING },
+                },
+                required: ['symbol', 'grade', 'thesis', 'invalidationRule'],
+              },
+            },
+            rejectedByAi: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  symbol: { type: Type.STRING },
+                  direction: { type: Type.STRING },
+                  reason: { type: Type.STRING },
+                },
+                required: ['symbol', 'direction', 'reason'],
+              },
+            },
+          },
+          required: ['marketBias', 'standAside', 'committeeVerdict', 'approvedSetups', 'rejectedByAi'],
+        },
+      },
+    });
+
+    const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+      marketBias?: string;
+      standAside?: boolean;
+      committeeVerdict?: string;
+      approvedSetups?: Array<{
+        symbol: string;
+        grade: string;
+        thesis: string;
+        invalidationRule: string;
+      }>;
+      rejectedByAi?: Array<{
+        symbol: string;
+        direction: string;
+        reason: string;
+      }>;
+    };
+
+    const rawBias = String(parsed.marketBias || 'NEUTRAL_VOLATILE').toUpperCase();
+    const marketBias: DeskCommitteeReview['marketBias'] =
+      rawBias === 'BULLISH' || rawBias === 'BEARISH' ? rawBias : 'NEUTRAL_VOLATILE';
+
+    const validSymbols = new Set(shortlistCandidates.map((c) => c.symbol));
+    const candidateDirMap = new Map(shortlistCandidates.map((c) => [c.symbol, c.direction]));
+
+    const approvedSetups: DeskCommitteeReview['approvedSetups'] = [];
+    const seenApproved = new Set<string>();
+    for (const item of parsed.approvedSetups || []) {
+      const sym = String(item.symbol || '').trim().toUpperCase();
+      if (!validSymbols.has(sym) || seenApproved.has(sym)) continue;
+      seenApproved.add(sym);
+      approvedSetups.push({
+        symbol: sym,
+        grade: String(item.grade || '').toUpperCase().includes('A+') ? 'A+' : 'A',
+        thesis: String(item.thesis || '').trim(),
+        invalidationRule: String(item.invalidationRule || '').trim(),
+      });
+    }
+
+    const standAside = Boolean(parsed.standAside) || approvedSetups.length === 0;
+    const rejectedByAi: DeskCommitteeReview['rejectedByAi'] = [];
+    for (const r of parsed.rejectedByAi || []) {
+      const sym = String(r.symbol || '').trim().toUpperCase();
+      if (!sym || seenApproved.has(sym)) continue;
+      const dir =
+        candidateDirMap.get(sym) ||
+        (String(r.direction || '').toUpperCase() === 'SELL' ? 'SELL' : 'BUY');
+      rejectedByAi.push({
+        symbol: sym,
+        direction: dir,
+        reason: String(r.reason || 'Vetoed by AI Risk Committee').trim(),
+      });
+    }
+
+    for (const cand of shortlistCandidates) {
+      if (!seenApproved.has(cand.symbol) && !rejectedByAi.some((x) => x.symbol === cand.symbol)) {
+        rejectedByAi.push({
+          symbol: cand.symbol,
+          direction: cand.direction,
+          reason: standAside
+            ? 'Session stand-aside posture — avoided lower-conviction entries'
+            : 'Excluded by AI Risk Committee after confluence & risk review',
+        });
+      }
+    }
+
+    return {
+      review: {
+        marketBias,
+        standAside,
+        committeeVerdict: String(parsed.committeeVerdict || '').trim(),
+        approvedSetups: standAside ? [] : approvedSetups,
+        rejectedByAi,
+        generatedAt: new Date().toISOString(),
+        engineStatus: 'gemini_live',
+      },
+      error: null,
+      isRateLimited: false,
+    };
+  } catch (err) {
+    const formatted = formatGeminiError(err);
+    return {
+      review: null,
       error: formatted.message,
       isRateLimited: formatted.isRateLimited,
     };
