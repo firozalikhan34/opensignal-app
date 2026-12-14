@@ -4,20 +4,26 @@ import {
   ArrowUpRight,
   CheckCircle2,
   Clock,
+  Download,
   RefreshCw,
   RotateCcw,
   Search,
   Target,
+  Trash2,
   X,
   XCircle,
 } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import { apiRequest } from '../lib/api';
+import { getIndianMarketSessionStatus } from '../lib/marketHours';
 import type {
   IndexQuote,
   IndexSignal,
   IndicesDashboardPayload,
   IntradaySignal,
   MarketQuote,
+  MscDashboardPayload,
+  MscSignal,
   PaperEntryMode,
   PaperPortfolioPayload,
   PaperTargetMode,
@@ -69,9 +75,11 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
 }) => {
   const [portfolio, setPortfolio] = useState<PaperPortfolioPayload | null>(null);
   const [indicesData, setIndicesData] = useState<IndicesDashboardPayload | null>(null);
+  const [mscData, setMscData] = useState<MscDashboardPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [closingId, setClosingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [resetting, setResetting] = useState(false);
   const [showResetBox, setShowResetBox] = useState(false);
   const [resetCapital, setResetCapital] = useState<number>(1000000);
@@ -88,25 +96,30 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
     preselectedSetup?.symbol || ''
   );
 
-  // Simple order ticket state
+  // Simple order ticket state (Qty + Invested Amount synced bidirectionally)
   const [orderSide, setOrderSide] = useState<'BUY' | 'SELL'>('BUY');
   const [entryMode, setEntryMode] = useState<PaperEntryMode>('LIVE');
   const [targetMode, setTargetMode] = useState<PaperTargetMode>('TARGET_1');
   const [customTarget, setCustomTarget] = useState<string>('');
   const [stopLossInput, setStopLossInput] = useState<string>('');
   const [qtyInput, setQtyInput] = useState<string>('10');
+  const [amountInput, setAmountInput] = useState<string>('25000');
 
-  // Positions / History tab
+  // Positions / Saved History tab
   const [tradesTab, setTradesTab] = useState<'OPEN' | 'CLOSED'>('OPEN');
+  const [historyFilter, setHistoryFilter] = useState<'ALL' | 'TARGET_HIT' | 'SL_HIT' | 'CLOSED_MANUAL'>('ALL');
+  const [historySearch, setHistorySearch] = useState('');
 
   const loadData = useCallback(async () => {
     try {
-      const [ptRes, idxRes] = await Promise.all([
+      const [ptRes, idxRes, mscRes] = await Promise.all([
         apiRequest<PaperPortfolioPayload>('/api/paper-trading'),
         apiRequest<IndicesDashboardPayload>('/api/market/indices'),
+        apiRequest<MscDashboardPayload>('/api/market/msc').catch(() => null),
       ]);
       setPortfolio(ptRes);
       setIndicesData(idxRes);
+      if (mscRes) setMscData(mscRes);
       setError(null);
       if (ptRes.autoResolved?.length) {
         const hitText = ptRes.autoResolved
@@ -130,9 +143,14 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
     void loadData();
   }, [loadData]);
 
-  // Poll portfolio & indices ticks every 4 seconds for automatic target/SL evaluation
+  // Poll portfolio every 4 seconds while open positions exist during live market hours
   useEffect(() => {
     const timer = setInterval(async () => {
+      const session = getIndianMarketSessionStatus();
+      const hasOpen = (portfolio?.openTrades?.length ?? 0) > 0;
+      if (!hasOpen || (!session.isLive && !session.isMcxOpen)) {
+        return;
+      }
       try {
         const ptRes = await apiRequest<PaperPortfolioPayload>('/api/paper-trading');
         setPortfolio(ptRes);
@@ -152,9 +170,9 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
       }
     }, 4000);
     return () => clearInterval(timer);
-  }, []);
+  }, [portfolio?.openTrades?.length]);
 
-  // Build real-time LTP lookup across intraday quotes + SSE core indices + Indices panel data
+  // Build real-time LTP lookup across intraday, indices & commodities quotes
   const liveLtpMap = useMemo(() => {
     const map = new Map<string, number>();
     for (const q of quotes) {
@@ -166,11 +184,14 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
     for (const q of indicesData?.quotes || []) {
       if (q.ltp > 0) map.set(q.symbol, q.ltp);
     }
+    for (const q of mscData?.quotes || []) {
+      if (q.ltp > 0) map.set(q.symbol, q.ltp);
+    }
     for (const idx of liveIndices || []) {
       if (idx.ltp > 0) map.set(idx.symbol, idx.ltp);
     }
     return map;
-  }, [quotes, intradaySignals, indicesData?.quotes, liveIndices]);
+  }, [quotes, intradaySignals, indicesData?.quotes, mscData?.quotes, liveIndices]);
 
   const stockSetups = useMemo<UnifiedSetup[]>(() => {
     return intradaySignals.map((s) => ({
@@ -212,9 +233,27 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
     }));
   }, [indicesData?.signals, liveLtpMap]);
 
+  const commoditySetups = useMemo<UnifiedSetup[]>(() => {
+    const list: MscSignal[] = mscData?.signals || [];
+    return list.map((s) => ({
+      symbol: s.symbol,
+      name: s.name,
+      segment: 'COMMODITY',
+      subLabel: s.sector,
+      direction: s.direction,
+      ltp: liveLtpMap.get(s.symbol) ?? s.ltp,
+      entryPrice: s.entryPrice,
+      targetPrice1: s.targetPrice1,
+      targetPrice2: s.targetPrice2,
+      stopLoss: s.stopLoss,
+      riskRewardRatio: s.riskRewardRatio,
+      signalTimeIST: s.signalTimeIST,
+    }));
+  }, [mscData?.signals, liveLtpMap]);
+
   const allSetups = useMemo(
-    () => [...stockSetups, ...indexSetups],
-    [stockSetups, indexSetups]
+    () => [...stockSetups, ...indexSetups, ...commoditySetups],
+    [stockSetups, indexSetups, commoditySetups]
   );
 
   // Sync ticket fields whenever user clicks a signal setup
@@ -226,13 +265,14 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
     setTargetMode('TARGET_1');
     setCustomTarget(setup.targetPrice1.toFixed(2));
     setStopLossInput(setup.stopLoss.toFixed(2));
-    // Pick a clean default qty based on instrument price
+    let defaultQty: number;
     if (setup.segment === 'INDEX') {
-      setQtyInput(setup.ltp > 40000 ? '1' : '2');
+      defaultQty = setup.ltp > 40000 ? 1 : 2;
     } else {
-      const approxUnits = Math.max(1, Math.min(100, Math.round(25000 / Math.max(setup.ltp, 1))));
-      setQtyInput(String(approxUnits));
+      defaultQty = Math.max(1, Math.min(100, Math.round(25000 / Math.max(setup.ltp, 1))));
     }
+    setQtyInput(String(defaultQty));
+    setAmountInput(String(Math.round(defaultQty * setup.ltp)));
     setError(null);
   }, []);
 
@@ -248,16 +288,20 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
     }
   }, [preselectedSetup, allSetups, applySetupToTicket, onClearPreselect]);
 
+  const activePool =
+    segmentTab === 'INDEX'
+      ? indexSetups
+      : segmentTab === 'COMMODITY'
+      ? commoditySetups
+      : stockSetups;
+
   // Select default first signal once loaded
   useEffect(() => {
     if (selectedSymbol) return;
-    const pool = segmentTab === 'INDEX' ? indexSetups : stockSetups;
-    if (pool.length > 0) {
-      applySetupToTicket(pool[0]);
+    if (activePool.length > 0) {
+      applySetupToTicket(activePool[0]);
     }
-  }, [selectedSymbol, segmentTab, stockSetups, indexSetups, applySetupToTicket]);
-
-  const activePool = segmentTab === 'INDEX' ? indexSetups : stockSetups;
+  }, [selectedSymbol, activePool, applySetupToTicket]);
 
   const filteredPool = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -284,16 +328,15 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
     );
   }, [allSetups, selectedSymbol, filteredPool, activePool]);
 
-  // When user switches segment tab manually, select top item in that segment if current isn't in it
   const handleSwitchSegment = (seg: PaperTradeSegment) => {
     setSegmentTab(seg);
-    const pool = seg === 'INDEX' ? indexSetups : stockSetups;
+    const pool =
+      seg === 'INDEX' ? indexSetups : seg === 'COMMODITY' ? commoditySetups : stockSetups;
     if (pool.length > 0 && !pool.some((s) => s.symbol === selectedSymbol)) {
       applySetupToTicket(pool[0]);
     }
   };
 
-  // When user flips BUY/SELL manually in the ticket, recalculate sensible levels if signal had opposite side
   const handleSideToggle = (nextSide: 'BUY' | 'SELL') => {
     setOrderSide(nextSide);
     if (!activeSetup) return;
@@ -342,15 +385,51 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
   }, [activeSetup, stopLossInput]);
 
   const qtyNum = Math.max(0, Math.floor(Number(qtyInput) || 0));
-  const requiredMargin = qtyNum * resolvedEntryPrice;
+  const investedAmount = qtyNum * resolvedEntryPrice;
+
+  const handleQtyChange = (val: string) => {
+    setQtyInput(val);
+    const q = Math.max(0, Math.floor(Number(val) || 0));
+    if (resolvedEntryPrice > 0) {
+      setAmountInput(String(Math.round(q * resolvedEntryPrice)));
+    }
+  };
+
+  const handleAmountChange = (val: string) => {
+    setAmountInput(val);
+    const amt = Number(val);
+    if (Number.isFinite(amt) && amt > 0 && resolvedEntryPrice > 0) {
+      const calcQty = Math.max(1, Math.floor(amt / resolvedEntryPrice));
+      setQtyInput(String(calcQty));
+    }
+  };
+
+  const handleAmountPreset = (amt: number) => {
+    if (resolvedEntryPrice <= 0) return;
+    const calcQty = Math.max(1, Math.floor(amt / resolvedEntryPrice));
+    setQtyInput(String(calcQty));
+    setAmountInput(String(Math.round(calcQty * resolvedEntryPrice)));
+  };
+
+  const handleEntryModeChange = (mode: PaperEntryMode) => {
+    setEntryMode(mode);
+    if (!activeSetup) return;
+    const nextEntry = mode === 'SIGNAL_ENTRY' ? activeSetup.entryPrice : activeSetup.ltp;
+    if (nextEntry > 0 && qtyNum > 0) {
+      setAmountInput(String(Math.round(qtyNum * nextEntry)));
+    }
+  };
+
   const estReward =
     orderSide === 'BUY'
       ? (resolvedTargetPrice - resolvedEntryPrice) * qtyNum
       : (resolvedEntryPrice - resolvedTargetPrice) * qtyNum;
+  const estRewardPct = investedAmount > 0 ? (estReward / investedAmount) * 100 : 0;
   const estRisk =
     orderSide === 'BUY'
       ? (resolvedEntryPrice - resolvedStopLoss) * qtyNum
       : (resolvedStopLoss - resolvedEntryPrice) * qtyNum;
+  const estRiskPct = investedAmount > 0 ? (estRisk / investedAmount) * 100 : 0;
 
   const handleAutoQty = () => {
     if (!activeSetup || !portfolio) return;
@@ -361,6 +440,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
     const riskQty = Math.floor(riskBudget / Math.max(perUnitRisk, 0.5));
     const chosen = Math.max(1, Math.min(riskQty, maxAffordable));
     setQtyInput(String(chosen));
+    setAmountInput(String(Math.round(chosen * resolvedEntryPrice)));
   };
 
   const handlePlaceOrder = async (e: React.FormEvent) => {
@@ -380,6 +460,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
           segment: activeSetup.segment,
           direction: orderSide,
           qty: qtyNum,
+          investAmount: Number(investedAmount.toFixed(2)),
           entryMode,
           targetMode,
           customTargetPrice: resolvedTargetPrice,
@@ -389,9 +470,10 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
       setPortfolio(res.portfolio);
       setTradesTab('OPEN');
       setNotice(
-        `Paper ${res.trade.direction} placed: ${res.trade.qty} ${res.trade.symbol} @ ₹${fmtInr(
-          res.trade.entryPrice
-        )} · Target ₹${fmtInr(res.trade.targetPrice)}`
+        `Paper ${res.trade.direction} placed: ${res.trade.qty} ${res.trade.symbol} (Invested ₹${fmtInr(
+          res.trade.investedAmount,
+          0
+        )}) · Target ₹${fmtInr(res.trade.targetPrice)}`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to place paper order');
@@ -412,7 +494,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
       });
       setPortfolio(res.portfolio);
       setNotice(
-        `Closed ${res.trade.symbol} @ ₹${fmtInr(res.trade.exitPrice ?? res.trade.livePrice)} · P&L ${fmtSignedInr(
+        `Closed ${res.trade.symbol} · Invested ₹${fmtInr(res.trade.investedAmount, 0)} · P&L ${fmtSignedInr(
           res.trade.realizedPnl ?? 0
         )}`
       );
@@ -420,6 +502,22 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
       setError(err instanceof Error ? err.message : 'Unable to close trade');
     } finally {
       setClosingId(null);
+    }
+  };
+
+  const handleDeleteHistoryItem = async (id: string) => {
+    setDeletingId(id);
+    setError(null);
+    try {
+      const res = await apiRequest<{ portfolio: PaperPortfolioPayload }>(
+        `/api/paper-trading/orders/${id}`,
+        { method: 'DELETE' }
+      );
+      setPortfolio(res.portfolio);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to remove history item');
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -434,13 +532,15 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
           method: 'POST',
           body: JSON.stringify({
             startingCapital: resetCapital,
-            clearTrades: true,
+            clearTrades: false,
           }),
         }
       );
       setPortfolio(res.portfolio);
       setShowResetBox(false);
-      setNotice(`Virtual account reset to ₹${fmtInr(resetCapital, 0)}`);
+      setNotice(
+        `Session capital reset to ₹${fmtInr(resetCapital, 0)} · All previous trades kept in Saved History`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to reset virtual account');
     } finally {
@@ -457,10 +557,16 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
         t.direction === 'BUY'
           ? (liveLtp - t.entryPrice) * t.qty
           : (t.entryPrice - liveLtp) * t.qty;
-      const invested = Math.max(t.entryPrice * t.qty, 0.01);
-      const pnlPct = (pnl / invested) * 100;
+      const invested = t.investedAmount ?? Math.max(t.entryPrice * t.qty, 0.01);
+      const currentVal =
+        t.direction === 'BUY'
+          ? liveLtp * t.qty
+          : invested + (t.entryPrice - liveLtp) * t.qty;
+      const pnlPct = (pnl / Math.max(invested, 0.01)) * 100;
       return {
         ...t,
+        investedAmount: Number(invested.toFixed(2)),
+        currentValue: Number(currentVal.toFixed(2)),
         livePrice: liveLtp,
         unrealizedPnl: Number(pnl.toFixed(2)),
         unrealizedPnlPct: Number(pnlPct.toFixed(2)),
@@ -475,6 +581,61 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
 
   const account = portfolio?.account;
   const closedTrades = portfolio?.closedTrades || [];
+  const historySummary = portfolio?.historySummary;
+
+  const filteredClosedTrades = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    return closedTrades.filter((t) => {
+      if (historyFilter !== 'ALL' && t.status !== historyFilter) return false;
+      if (q) {
+        const hay = `${t.symbol} ${t.name} ${t.segment}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [closedTrades, historyFilter, historySearch]);
+
+  const handleExportHistory = () => {
+    if (filteredClosedTrades.length === 0) return;
+    const rows = filteredClosedTrades.map((t) => {
+      const inv = t.investedAmount ?? Number((t.entryPrice * t.qty).toFixed(2));
+      const exitP = t.exitPrice ?? t.livePrice;
+      const realized = t.realizedPnl ?? 0;
+      const exitVal = Number((inv + realized).toFixed(2));
+      return {
+        'Trade ID': t.id,
+        'Opened (IST)': t.openedAtIST,
+        'Closed (IST)': t.closedAtIST || t.openedAtIST,
+        Segment: t.segment,
+        Symbol: t.symbol,
+        Name: t.name,
+        Side: t.direction,
+        Qty: t.qty,
+        'Entry Price (INR)': Number(t.entryPrice.toFixed(2)),
+        'Exit Price (INR)': Number(exitP.toFixed(2)),
+        'Invested Amount (INR)': inv,
+        'Closing Value (INR)': exitVal,
+        'Target (INR)': Number(t.targetPrice.toFixed(2)),
+        'Stop Loss (INR)': Number(t.stopLoss.toFixed(2)),
+        Outcome:
+          t.status === 'TARGET_HIT'
+            ? 'Target Hit'
+            : t.status === 'SL_HIT'
+            ? 'Stop Loss Hit'
+            : 'Manual Exit',
+        'Realized P&L (INR)': Number(realized.toFixed(2)),
+        'Return (%)': Number((t.realizedPnlPct ?? 0).toFixed(2)),
+        Session: t.archivedSession ? 'Past Session' : 'Current Session',
+      };
+    });
+
+    const sheet = XLSX.utils.json_to_sheet(rows);
+    sheet['!cols'] = Object.keys(rows[0] || {}).map((k) => ({ wch: Math.max(k.length + 3, 14) }));
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, sheet, 'Paper Trade History');
+    const dateStamp = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    XLSX.writeFile(wb, `SignalDesk-Paper-Trade-History-${dateStamp}.xlsx`);
+  };
 
   if (loading && !portfolio) {
     return (
@@ -497,7 +658,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
             Paper Trading Simulator
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Practice with virtual INR capital on live Intraday Stock and Index setups · Auto-tracks Target 1, Target 2 &amp; Stop Loss
+            Test Intraday, Index &amp; Commodity setups with virtual INR · Tracks exact invested amount, live value &amp; permanently saves trade history
           </p>
         </div>
 
@@ -529,9 +690,9 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
         >
           <div className="text-xs text-slate-700 dark:text-slate-300">
             <span className="font-semibold text-slate-900 dark:text-slate-100">
-              Reset Virtual Paper Account:
+              Reset Session Capital:
             </span>{' '}
-            Choose starting balance (clears open &amp; closed paper trades).
+            Start a fresh balance while keeping all past trades permanently in Saved History.
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {[100000, 500000, 1000000, 2500000].map((amt) => (
@@ -551,9 +712,9 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
             <button
               type="submit"
               disabled={resetting}
-              className="px-3.5 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-60 rounded-lg cursor-pointer whitespace-nowrap"
+              className="px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 rounded-lg cursor-pointer whitespace-nowrap"
             >
-              {resetting ? 'Resetting...' : 'Confirm Reset'}
+              {resetting ? 'Resetting...' : 'Start New Session'}
             </button>
             <button
               type="button"
@@ -608,7 +769,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
               ₹{fmtInr(account.availableBalance, 0)}
             </div>
             <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              Base ₹{fmtInr(account.startingCapital, 0)} · Used ₹{fmtInr(account.usedMargin, 0)}
+              Base ₹{fmtInr(account.startingCapital, 0)} · Deployed ₹{fmtInr(account.usedMargin, 0)}
             </div>
           </div>
 
@@ -631,7 +792,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
           </div>
 
           <div className="p-4 sm:p-5 space-y-1">
-            <div className="text-xs text-slate-500 dark:text-slate-400">Realized P&amp;L</div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">Session Realized P&amp;L</div>
             <div
               className={`text-xl font-mono font-bold tabular-nums ${
                 account.realizedPnl > 0
@@ -655,25 +816,19 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
               ₹{fmtInr(account.startingCapital + account.realizedPnl + liveUnrealizedTotal, 0)}
             </div>
             <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              Net Return{' '}
-              {(
-                ((account.realizedPnl + liveUnrealizedTotal) /
-                  Math.max(account.startingCapital, 1)) *
-                100
-              ).toFixed(2)}
-              %
+              Saved History: {historySummary?.totalClosedTrades ?? closedTrades.length} trades
             </div>
           </div>
         </section>
       )}
 
-      {/* Simple Two-Column Workspace: Left = Pick Setup | Right = Simple Order Ticket */}
+      {/* Two-Column Workspace: Left = Pick Setup | Right = Simple Order Ticket */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left: Given Signals Selector */}
+        {/* Left: Qualified Signals Selector */}
         <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
           <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-800 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
                 <button
                   type="button"
                   onClick={() => handleSwitchSegment('STOCK')}
@@ -683,7 +838,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                   }`}
                 >
-                  Intraday Stocks ({stockSetups.length})
+                  Intraday ({stockSetups.length})
                 </button>
                 <button
                   type="button"
@@ -695,6 +850,17 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                   }`}
                 >
                   Indices ({indexSetups.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchSegment('COMMODITY')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                    segmentTab === 'COMMODITY'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  Commodities ({commoditySetups.length})
                 </button>
               </div>
 
@@ -725,6 +891,8 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                 placeholder={
                   segmentTab === 'INDEX'
                     ? 'Search NIFTY 50, SENSEX, BANK NIFTY...'
+                    : segmentTab === 'COMMODITY'
+                    ? 'Search MCX, VEDL, HINDALCO...'
                     : 'Search RELIANCE, HDFCBANK, TCS...'
                 }
                 aria-label="Filter setups"
@@ -733,10 +901,16 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
             </div>
           </div>
 
-          <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[540px] overflow-y-auto">
+          <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[560px] overflow-y-auto">
             {filteredPool.length === 0 ? (
               <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
-                No {segmentTab === 'INDEX' ? 'index' : 'stock'} setups match your filter.
+                No qualified{' '}
+                {segmentTab === 'INDEX'
+                  ? 'index'
+                  : segmentTab === 'COMMODITY'
+                  ? 'commodity'
+                  : 'intraday stock'}{' '}
+                setups match your filter right now.
               </div>
             ) : (
               filteredPool.map((item) => {
@@ -836,11 +1010,11 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
           </div>
         </div>
 
-        {/* Right: Simple Paper Order Ticket */}
+        {/* Right: Simple Paper Order Ticket with Amount & Quantity */}
         <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-5">
           {!activeSetup ? (
             <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
-              Select any Intraday Stock or Index setup from the list to test it.
+              Select any Intraday Stock, Index, or Commodity setup from the list to test it.
             </div>
           ) : (
             <form onSubmit={handlePlaceOrder} className="space-y-4">
@@ -848,7 +1022,11 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
               <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
                 <div className="min-w-0">
                   <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                    {activeSetup.segment === 'INDEX' ? 'Index Paper Order' : 'Intraday Stock Paper Order'}
+                    {activeSetup.segment === 'INDEX'
+                      ? 'Index Paper Order'
+                      : activeSetup.segment === 'COMMODITY'
+                      ? 'Commodity Paper Order'
+                      : 'Intraday Stock Paper Order'}
                   </div>
                   <h2 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100 truncate">
                     {activeSetup.symbol}
@@ -904,7 +1082,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                 <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
                   <button
                     type="button"
-                    onClick={() => setEntryMode('LIVE')}
+                    onClick={() => handleEntryModeChange('LIVE')}
                     className={`py-1.5 px-2 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                       entryMode === 'LIVE'
                         ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
@@ -915,7 +1093,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setEntryMode('SIGNAL_ENTRY')}
+                    onClick={() => handleEntryModeChange('SIGNAL_ENTRY')}
                     className={`py-1.5 px-2 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                       entryMode === 'SIGNAL_ENTRY'
                         ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
@@ -975,7 +1153,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                 </div>
               </div>
 
-              {/* Target, Stop Loss & Quantity Inputs */}
+              {/* Target & Stop Loss Inputs */}
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label
@@ -1017,14 +1195,12 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                 </div>
               </div>
 
-              <div className="space-y-1.5">
+              {/* Bidirectional Invested Amount (₹) + Quantity Inputs */}
+              <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <label
-                    htmlFor="paper-qty"
-                    className="block text-xs font-medium text-slate-600 dark:text-slate-400"
-                  >
-                    Quantity ({activeSetup.segment === 'INDEX' ? 'Units / Lots' : 'Shares'})
-                  </label>
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                    Investment Amount (₹) &amp; Quantity
+                  </span>
                   <button
                     type="button"
                     onClick={handleAutoQty}
@@ -1033,62 +1209,100 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                     Auto Size (2% Risk)
                   </button>
                 </div>
-                <div className="flex items-center gap-2">
-                  <input
-                    id="paper-qty"
-                    type="number"
-                    min={1}
-                    max={100000}
-                    step={1}
-                    value={qtyInput}
-                    onChange={(e) => setQtyInput(e.target.value)}
-                    className="w-28 px-3 py-2 text-sm font-mono font-bold tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {(activeSetup.segment === 'INDEX' ? [1, 2, 5, 10] : [5, 10, 25, 50]).map(
-                      (qPreset) => (
-                        <button
-                          key={qPreset}
-                          type="button"
-                          onClick={() => setQtyInput(String(qPreset))}
-                          className={`px-2.5 py-1.5 text-xs font-mono font-medium rounded-lg border cursor-pointer ${
-                            qtyNum === qPreset
-                              ? 'bg-slate-900 text-white border-slate-900 dark:bg-slate-700 dark:border-slate-600'
-                              : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                          }`}
-                        >
-                          {qPreset}
-                        </button>
-                      )
-                    )}
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor="paper-amount"
+                      className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1"
+                    >
+                      Amount to Invest (₹)
+                    </label>
+                    <input
+                      id="paper-amount"
+                      type="number"
+                      min={1}
+                      step="100"
+                      value={amountInput}
+                      onChange={(e) => handleAmountChange(e.target.value)}
+                      className="w-full px-3 py-2 text-sm font-mono font-bold tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
                   </div>
+
+                  <div>
+                    <label
+                      htmlFor="paper-qty"
+                      className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1"
+                    >
+                      Qty ({activeSetup.segment === 'INDEX' ? 'Units' : 'Shares'})
+                    </label>
+                    <input
+                      id="paper-qty"
+                      type="number"
+                      min={1}
+                      max={100000}
+                      step={1}
+                      value={qtyInput}
+                      onChange={(e) => handleQtyChange(e.target.value)}
+                      className="w-full px-3 py-2 text-sm font-mono font-bold tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[10000, 25000, 50000, 100000].map((amtPreset) => (
+                    <button
+                      key={amtPreset}
+                      type="button"
+                      onClick={() => handleAmountPreset(amtPreset)}
+                      className="px-2.5 py-1 text-[11px] font-mono font-medium rounded-md border bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
+                    >
+                      ₹{(amtPreset / 1000).toFixed(0)}K
+                    </button>
+                  ))}
+                  <span className="text-[11px] text-slate-400 dark:text-slate-500 mx-0.5">|</span>
+                  {(activeSetup.segment === 'INDEX' ? [1, 2, 5] : [10, 25, 50]).map((qPreset) => (
+                    <button
+                      key={qPreset}
+                      type="button"
+                      onClick={() => handleQtyChange(String(qPreset))}
+                      className={`px-2 py-1 text-[11px] font-mono font-medium rounded-md border cursor-pointer ${
+                        qtyNum === qPreset
+                          ? 'bg-slate-900 text-white border-slate-900 dark:bg-slate-700 dark:border-slate-600'
+                          : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      {qPreset} qty
+                    </button>
+                  ))}
                 </div>
               </div>
 
-              {/* Pre-Trade Payout Summary */}
+              {/* Pre-Trade Amount & Payout Summary */}
               <div className="grid grid-cols-3 gap-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs font-mono tabular-nums">
                 <div>
                   <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
-                    Margin Needed
+                    Exact Invested
                   </span>
                   <span className="font-semibold text-slate-900 dark:text-slate-100">
-                    ₹{fmtInr(requiredMargin, 0)}
+                    ₹{fmtInr(investedAmount, 0)}
                   </span>
                 </div>
                 <div>
                   <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
-                    Est. Target Profit
+                    Target Profit
                   </span>
                   <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                    {fmtSignedInr(estReward)}
+                    {fmtSignedInr(estReward)} ({estRewardPct >= 0 ? '+' : ''}
+                    {estRewardPct.toFixed(1)}%)
                   </span>
                 </div>
                 <div>
                   <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
-                    Max Risk at SL
+                    Max SL Loss
                   </span>
                   <span className="font-semibold text-red-600 dark:text-red-400">
-                    -{fmtInr(Math.max(0, estRisk))}
+                    -₹{fmtInr(Math.max(0, estRisk), 0)} (-{Math.max(0, estRiskPct).toFixed(1)}%)
                   </span>
                 </div>
               </div>
@@ -1104,14 +1318,14 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
               >
                 {submitting
                   ? 'Placing Paper Trade...'
-                  : `Place Paper ${orderSide} · ${activeSetup.symbol}`}
+                  : `Place Paper ${orderSide} · ₹${fmtInr(investedAmount, 0)}`}
               </button>
             </form>
           )}
         </div>
       </section>
 
-      {/* Open Positions & Closed Trade History */}
+      {/* Open Positions & Permanently Saved Trade History */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
         <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
@@ -1135,12 +1349,14 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                   : 'text-slate-600 dark:text-slate-400'
               }`}
             >
-              Closed Trade History ({closedTrades.length})
+              Saved Trade History ({closedTrades.length})
             </button>
           </div>
 
           <span className="text-xs text-slate-500 dark:text-slate-400">
-            Positions auto-close when live price hits your selected Target or Stop Loss
+            {tradesTab === 'OPEN'
+              ? 'Positions auto-close when live price hits your selected Target or Stop Loss'
+              : 'All completed paper trades are saved permanently with invested amount and P&L'}
           </span>
         </div>
 
@@ -1152,7 +1368,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                 No active paper positions right now
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Select any Intraday Stock or Index setup above and click Place Paper Trade to start testing targets.
+                Enter an investment amount above and click Place Paper Trade to start testing targets.
               </p>
             </div>
           ) : (
@@ -1163,10 +1379,10 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                     <th className="py-3 px-4">Instrument</th>
                     <th className="py-3 px-3">Side</th>
                     <th className="py-3 px-3 text-right">Qty</th>
-                    <th className="py-3 px-3 text-right">Entry Price</th>
-                    <th className="py-3 px-3 text-right">Live LTP</th>
-                    <th className="py-3 px-3 text-right">Target</th>
-                    <th className="py-3 px-3 text-right">Stop Loss</th>
+                    <th className="py-3 px-3 text-right">Invested Amt</th>
+                    <th className="py-3 px-3 text-right">Entry → Live LTP</th>
+                    <th className="py-3 px-3 text-right">Current Value</th>
+                    <th className="py-3 px-3 text-right">Target / SL</th>
                     <th className="py-3 px-3 text-right">Live P&amp;L</th>
                     <th className="py-3 px-4 text-right">Action</th>
                   </tr>
@@ -1190,7 +1406,13 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                             {t.symbol}
                           </div>
                           <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-                            <span>{t.segment === 'INDEX' ? 'Index' : 'Stock'}</span>
+                            <span>
+                              {t.segment === 'INDEX'
+                                ? 'Index'
+                                : t.segment === 'COMMODITY'
+                                ? 'Commodity'
+                                : 'Stock'}
+                            </span>
                             <span>·</span>
                             <span className="inline-flex items-center gap-0.5 font-mono tabular-nums">
                               <Clock className="w-3 h-3" />
@@ -1212,14 +1434,27 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                         <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
                           {t.qty}
                         </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                          ₹{fmtInr(t.entryPrice)}
+                        <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                          ₹{fmtInr(t.investedAmount)}
                         </td>
-                        <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                          ₹{fmtInr(t.livePrice)}
+                        <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                          <div className="text-slate-600 dark:text-slate-400">
+                            ₹{fmtInr(t.entryPrice)}
+                          </div>
+                          <div className="font-semibold text-slate-900 dark:text-slate-100">
+                            → ₹{fmtInr(t.livePrice)}
+                          </div>
                         </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-                          <div>₹{fmtInr(t.targetPrice)}</div>
+                        <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                          ₹{fmtInr(t.currentValue)}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                          <div className="text-emerald-700 dark:text-emerald-400">
+                            T ₹{fmtInr(t.targetPrice)}
+                          </div>
+                          <div className="text-[11px] text-red-600 dark:text-red-400">
+                            SL ₹{fmtInr(t.stopLoss)}
+                          </div>
                           <div className="w-16 ml-auto h-1 bg-slate-100 dark:bg-slate-800 rounded-sm overflow-hidden mt-1">
                             <div
                               className={`h-full ${
@@ -1229,11 +1464,8 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                             />
                           </div>
                         </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-red-600 dark:text-red-400">
-                          ₹{fmtInr(t.stopLoss)}
-                        </td>
                         <td
-                          className={`py-3 px-3 text-right font-mono font-bold tabular-nums ${
+                          className={`py-3 px-3 text-right font-mono font-bold tabular-nums whitespace-nowrap ${
                             isProfit
                               ? 'text-emerald-700 dark:text-emerald-400'
                               : 'text-red-600 dark:text-red-400'
@@ -1262,103 +1494,247 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
               </table>
             </div>
           )
-        ) : closedTrades.length === 0 ? (
-          <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
-            No closed paper trades yet. Closed trades and Target/SL hits will be recorded here.
-          </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-slate-100 dark:border-slate-800 text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  <th className="py-3 px-4">Closed Time</th>
-                  <th className="py-3 px-3">Instrument</th>
-                  <th className="py-3 px-3">Side</th>
-                  <th className="py-3 px-3 text-right">Qty</th>
-                  <th className="py-3 px-3 text-right">Entry</th>
-                  <th className="py-3 px-3 text-right">Exit</th>
-                  <th className="py-3 px-3">Outcome</th>
-                  <th className="py-3 px-4 text-right">Realized P&amp;L</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {closedTrades.map((t) => {
-                  const pnl = t.realizedPnl ?? 0;
-                  const pct = t.realizedPnlPct ?? 0;
-                  const isProfit = pnl > 0;
-                  return (
-                    <tr
-                      key={t.id}
-                      className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+          <div className="space-y-4">
+            {/* Saved History Summary & Filters */}
+            {closedTrades.length > 0 && (
+              <div className="px-4 sm:px-5 pt-4 space-y-3">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pb-3 border-b border-slate-100 dark:border-slate-800 text-xs font-mono tabular-nums">
+                  <div>
+                    <span className="block text-[11px] font-sans text-slate-500 dark:text-slate-400">
+                      Total Saved Trades
+                    </span>
+                    <span className="text-base font-bold text-slate-900 dark:text-slate-100">
+                      {historySummary?.totalClosedTrades ?? closedTrades.length}
+                    </span>
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                      {historySummary?.wins ?? 0}W / {historySummary?.losses ?? 0}L
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] font-sans text-slate-500 dark:text-slate-400">
+                      Total Capital Deployed
+                    </span>
+                    <span className="text-base font-bold text-slate-900 dark:text-slate-100">
+                      ₹{fmtInr(historySummary?.totalInvestedAmount ?? 0, 0)}
+                    </span>
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                      Cumulative invested
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] font-sans text-slate-500 dark:text-slate-400">
+                      All-Time Realized P&amp;L
+                    </span>
+                    <span
+                      className={`text-base font-bold ${
+                        (historySummary?.cumulativeRealizedPnl ?? 0) >= 0
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-red-600 dark:text-red-400'
+                      }`}
                     >
-                      <td className="py-3 px-4 font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                        {t.closedAtIST || t.openedAtIST}
-                      </td>
-                      <td className="py-3 px-3">
-                        <div className="font-display font-bold text-slate-900 dark:text-slate-100">
-                          {t.symbol}
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          {t.segment === 'INDEX' ? 'Index' : 'Stock'}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 font-mono font-semibold">
-                        <span
-                          className={
-                            t.direction === 'BUY'
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : 'text-red-600 dark:text-red-400'
-                          }
-                        >
-                          {t.direction}
-                        </span>
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                        {t.qty}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                        ₹{fmtInr(t.entryPrice)}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                        ₹{fmtInr(t.exitPrice ?? t.livePrice)}
-                      </td>
-                      <td className="py-3 px-3">
-                        {t.status === 'TARGET_HIT' ? (
-                          <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400">
-                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                            Target Hit
-                          </span>
-                        ) : t.status === 'SL_HIT' ? (
-                          <span className="inline-flex items-center gap-1 font-medium text-red-600 dark:text-red-400">
-                            <XCircle className="w-3.5 h-3.5 shrink-0" />
-                            Stop Loss Hit
-                          </span>
-                        ) : (
-                          <span className="font-medium text-slate-600 dark:text-slate-400">
-                            Manual Exit
-                          </span>
-                        )}
-                      </td>
-                      <td
-                        className={`py-3 px-4 text-right font-mono font-bold tabular-nums ${
-                          isProfit
-                            ? 'text-emerald-700 dark:text-emerald-400'
-                            : pnl < 0
-                            ? 'text-red-600 dark:text-red-400'
+                      {fmtSignedInr(historySummary?.cumulativeRealizedPnl ?? 0)}
+                    </span>
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                      Across all sessions
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] font-sans text-slate-500 dark:text-slate-400">
+                      Saved Win Rate
+                    </span>
+                    <span className="text-base font-bold text-slate-900 dark:text-slate-100">
+                      {historySummary?.winRatePct !== null && historySummary?.winRatePct !== undefined
+                        ? `${historySummary.winRatePct}%`
+                        : '—'}
+                    </span>
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                      Preserved on reset
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
+                    {([
+                      { key: 'ALL', label: `All (${closedTrades.length})` },
+                      { key: 'TARGET_HIT', label: 'Target Hit' },
+                      { key: 'SL_HIT', label: 'SL Hit' },
+                      { key: 'CLOSED_MANUAL', label: 'Manual Exit' },
+                    ] as const).map((f) => (
+                      <button
+                        key={f.key}
+                        type="button"
+                        onClick={() => setHistoryFilter(f.key)}
+                        className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                          historyFilter === f.key
+                            ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
                             : 'text-slate-600 dark:text-slate-400'
                         }`}
                       >
-                        <div>{fmtSignedInr(pnl)}</div>
-                        <div className="text-[10px] font-medium">
-                          ({pct >= 0 ? '+' : ''}
-                          {pct.toFixed(2)}%)
-                        </div>
-                      </td>
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={historySearch}
+                        onChange={(e) => setHistorySearch(e.target.value)}
+                        placeholder="Search saved trades..."
+                        className="pl-8 pr-3 py-1.5 w-44 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleExportHistory}
+                      disabled={filteredClosedTrades.length === 0}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-600 dark:bg-emerald-600 dark:hover:bg-emerald-500 disabled:opacity-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Export Excel ({filteredClosedTrades.length})</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {filteredClosedTrades.length === 0 ? (
+              <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
+                {closedTrades.length === 0
+                  ? 'No closed paper trades yet. Closed trades and Target/SL hits will be permanently saved here.'
+                  : 'No saved trades match the selected filter.'}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-100 dark:border-slate-800 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      <th className="py-3 px-4">Time (IST)</th>
+                      <th className="py-3 px-3">Instrument</th>
+                      <th className="py-3 px-3">Side</th>
+                      <th className="py-3 px-3 text-right">Qty</th>
+                      <th className="py-3 px-3 text-right">Invested Amt</th>
+                      <th className="py-3 px-3 text-right">Entry → Exit</th>
+                      <th className="py-3 px-3 text-right">Exit Value</th>
+                      <th className="py-3 px-3">Outcome</th>
+                      <th className="py-3 px-3 text-right">Net P&amp;L</th>
+                      <th className="py-3 px-4 text-right">Remove</th>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {filteredClosedTrades.map((t) => {
+                      const pnl = t.realizedPnl ?? 0;
+                      const pct = t.realizedPnlPct ?? 0;
+                      const isProfit = pnl > 0;
+                      const investedAmt =
+                        t.investedAmount ?? Number((t.entryPrice * t.qty).toFixed(2));
+                      const closingVal = Number((investedAmt + pnl).toFixed(2));
+                      return (
+                        <tr
+                          key={t.id}
+                          className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                        >
+                          <td className="py-3 px-4 font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                            <div>{t.closedAtIST || t.openedAtIST}</div>
+                            {t.openedAtIST !== t.closedAtIST && (
+                              <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                                In {t.openedAtIST}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="font-display font-bold text-slate-900 dark:text-slate-100">
+                              {t.symbol}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {t.segment === 'INDEX'
+                                ? 'Index'
+                                : t.segment === 'COMMODITY'
+                                ? 'Commodity'
+                                : 'Stock'}
+                              {t.archivedSession ? ' · Past Session' : ''}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 font-mono font-semibold">
+                            <span
+                              className={
+                                t.direction === 'BUY'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-red-600 dark:text-red-400'
+                              }
+                            >
+                              {t.direction}
+                            </span>
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                            {t.qty}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                            ₹{fmtInr(investedAmt)}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                            <div>₹{fmtInr(t.entryPrice)}</div>
+                            <div className="font-semibold text-slate-900 dark:text-slate-100">
+                              → ₹{fmtInr(t.exitPrice ?? t.livePrice)}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                            ₹{fmtInr(closingVal)}
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            {t.status === 'TARGET_HIT' ? (
+                              <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                Target Hit
+                              </span>
+                            ) : t.status === 'SL_HIT' ? (
+                              <span className="inline-flex items-center gap-1 font-medium text-red-600 dark:text-red-400">
+                                <XCircle className="w-3.5 h-3.5 shrink-0" />
+                                Stop Loss Hit
+                              </span>
+                            ) : (
+                              <span className="font-medium text-slate-600 dark:text-slate-400">
+                                Manual Exit
+                              </span>
+                            )}
+                          </td>
+                          <td
+                            className={`py-3 px-3 text-right font-mono font-bold tabular-nums whitespace-nowrap ${
+                              isProfit
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : pnl < 0
+                                ? 'text-red-600 dark:text-red-400'
+                                : 'text-slate-600 dark:text-slate-400'
+                            }`}
+                          >
+                            <div>{fmtSignedInr(pnl)}</div>
+                            <div className="text-[10px] font-medium">
+                              ({pct >= 0 ? '+' : ''}
+                              {pct.toFixed(2)}%)
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <button
+                              type="button"
+                              disabled={deletingId === t.id}
+                              onClick={() => void handleDeleteHistoryItem(t.id)}
+                              aria-label={`Remove ${t.symbol} from saved history`}
+                              className="p-1.5 text-slate-400 hover:text-red-600 dark:text-slate-500 dark:hover:text-red-400 disabled:opacity-50 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
       </section>

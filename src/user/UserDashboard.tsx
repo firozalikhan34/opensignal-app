@@ -38,6 +38,7 @@ import type {
   DashboardPayload,
   IndexMarketQuote,
   MscQuote,
+  PaperTradeSegment,
   UserAlert,
 } from '../types';
 import { AlertsPanel } from './AlertsPanel';
@@ -73,7 +74,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const [alertPreselect, setAlertPreselect] = useState<string | null>(null);
   const [paperPreselect, setPaperPreselect] = useState<{
     symbol: string;
-    segment: 'STOCK' | 'INDEX';
+    segment: PaperTradeSegment;
   } | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -129,9 +130,13 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     void loadDashboard();
   }, [loadDashboard]);
 
-  // Live marketplace price & indicator alert polling every 5 seconds
+  // Live marketplace price & indicator alert polling every 5 seconds (paused when market closed & research idle)
   useEffect(() => {
     const timer = setInterval(async () => {
+      const session = getIndianMarketWeekendStatus();
+      if (!session.isLive && !data?.researchRunning) {
+        return;
+      }
       try {
         const ticks = await apiRequest<
           Pick<
@@ -188,7 +193,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       }
     }, 5000);
     return () => clearInterval(timer);
-  }, [handleIncomingTriggered]);
+  }, [handleIncomingTriggered, data?.researchRunning]);
 
   // Real-time 1-second SSE stream for Nifty 50, Sensex, Bank Nifty & live ticker strip
   useEffect(() => {
@@ -365,7 +370,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     setActiveTab('alerts');
   };
 
-  const openPaperTradeFor = (symbol: string, segment: 'STOCK' | 'INDEX') => {
+  const openPaperTradeFor = (symbol: string, segment: PaperTradeSegment) => {
     setPaperPreselect({ symbol, segment });
     setActiveTab('paper');
   };
@@ -433,7 +438,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   : ''
               }`}
             >
-              MSC
+              Commodities
             </button>
             <button
               type="button"
@@ -558,12 +563,15 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               })}
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0 hidden lg:block">
-              {data.dataSource} · Updated{' '}
+              {data.dataSource} · {marketWeekendStatus.isMarketClosed ? 'Settled' : 'Updated'}{' '}
               {new Date(data.generatedAt).toLocaleTimeString('en-IN', {
+                timeZone: 'Asia/Kolkata',
                 hour: '2-digit',
                 minute: '2-digit',
                 second: '2-digit',
-              })}
+                hour12: false,
+              })}{' '}
+              IST
             </div>
           </div>
         </div>
@@ -598,7 +606,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       )}
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
-        {marketWeekendStatus.isWeekendClosed && !weekendBannerDismissed && (
+        {marketWeekendStatus.isMarketClosed && !weekendBannerDismissed && (
           <div
             role="status"
             className="flex items-start justify-between gap-3 px-4 py-3.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/80 rounded-xl text-amber-950 dark:text-amber-100"
@@ -1046,6 +1054,9 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                                     </span>
                                     <span className="font-semibold text-emerald-700 dark:text-emerald-400">
                                       ₹{sig.targetPrice1.toFixed(2)}
+                                      <span className="ml-1 text-[10px] opacity-80">
+                                        (+{(sig.target1Pct ?? (Math.abs(sig.targetPrice1 - sig.entryPrice) / Math.max(sig.entryPrice, 0.01)) * 100).toFixed(1)}%)
+                                      </span>
                                     </span>
                                   </div>
                                   <div>
@@ -1054,6 +1065,9 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                                     </span>
                                     <span className="font-semibold text-red-600 dark:text-red-400">
                                       ₹{sig.stopLoss.toFixed(2)}
+                                      <span className="ml-1 text-[10px] opacity-80">
+                                        (-{(sig.stopLossPct ?? (Math.abs(sig.entryPrice - sig.stopLoss) / Math.max(sig.entryPrice, 0.01)) * 100).toFixed(1)}%)
+                                      </span>
                                     </span>
                                   </div>
                                 </div>
@@ -1168,19 +1182,25 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                               </div>
                             </div>
                             <div>
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">Target 1</div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                Target 1 (+{(activeSignal.target1Pct ?? (Math.abs(activeSignal.targetPrice1 - activeSignal.entryPrice) / Math.max(activeSignal.entryPrice, 0.01)) * 100).toFixed(2)}%)
+                              </div>
                               <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
                                 ₹{activeSignal.targetPrice1.toFixed(2)}
                               </div>
                             </div>
                             <div>
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">Target 2</div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                Target 2 (+{(activeSignal.target2Pct ?? (Math.abs(activeSignal.targetPrice2 - activeSignal.entryPrice) / Math.max(activeSignal.entryPrice, 0.01)) * 100).toFixed(2)}%)
+                              </div>
                               <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
                                 ₹{activeSignal.targetPrice2.toFixed(2)}
                               </div>
                             </div>
                             <div>
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">Stop Loss</div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                Stop Loss (-{(activeSignal.stopLossPct ?? (Math.abs(activeSignal.entryPrice - activeSignal.stopLoss) / Math.max(activeSignal.entryPrice, 0.01)) * 100).toFixed(2)}%)
+                              </div>
                               <div className="text-base font-mono font-bold tabular-nums text-red-600 dark:text-red-400">
                                 ₹{activeSignal.stopLoss.toFixed(2)}
                               </div>
@@ -1909,7 +1929,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
             {activeTab === 'targets' && (
               <TargetHitsPanel
                 trackRecord={data.signalTrackRecord}
-                quotes={data.quotes || []}
+                quotes={[...(data.quotes || []), ...mscQuotes, ...indexQuotes]}
                 onCreateAlert={openAlertSetupFor}
               />
             )}
@@ -1970,14 +1990,14 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
         <button
           type="button"
           onClick={() => setActiveTab('msc')}
-          className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer ${
+          className={`flex flex-col items-center justify-center gap-0.5 text-[9px] sm:text-[10px] font-medium cursor-pointer min-w-0 px-0.5 ${
             activeTab === 'msc'
               ? 'text-blue-700 dark:text-blue-400'
               : 'text-slate-500 dark:text-slate-400'
           }`}
         >
-          <Layers className="w-4 h-4" />
-          <span>MSC</span>
+          <Layers className="w-4 h-4 shrink-0" />
+          <span className="truncate max-w-full leading-none">Commodities</span>
         </button>
         <button
           type="button"

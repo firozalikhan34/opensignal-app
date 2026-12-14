@@ -9,7 +9,11 @@ export interface SignalSummaryInput {
   ltp: number;
   entryPrice: number;
   targetPrice1: number;
+  targetPrice2?: number;
   stopLoss: number;
+  target1Pct?: number;
+  target2Pct?: number;
+  dailyAtrPct?: number;
   riskRewardRatio: string;
   score: number;
   gatesPassed: number;
@@ -151,8 +155,12 @@ export async function generateMorningResearch(
                 s.isLockedToday ? ' [ALREADY_LOCKED_TODAY]' : ''
               }, Score: ${s.score}, Gates: ${s.gatesPassed}/6${
                 s.failedGates.length ? ` (Missed: ${s.failedGates.join(', ')})` : ''
-              }, LTP: ₹${s.ltp}, Entry: ₹${s.entryPrice}, T1: ₹${s.targetPrice1}, SL: ₹${
-                s.stopLoss
+              }, LTP: ₹${s.ltp}, Entry: ₹${s.entryPrice}, T1: ₹${s.targetPrice1}${
+                s.target1Pct ? ` (+${s.target1Pct.toFixed(2)}%)` : ''
+              }, T2: ₹${s.targetPrice2 ?? s.targetPrice1}${
+                s.target2Pct ? ` (+${s.target2Pct.toFixed(2)}%)` : ''
+              }, SL: ₹${s.stopLoss}, DailyATR: ${
+                s.dailyAtrPct ? `${s.dailyAtrPct.toFixed(2)}%` : 'N/A'
               }, R:R ${s.riskRewardRatio}, RSI14: ${s.rsi14}, MACD Hist: ${
                 s.macdHist
               }, VWAP: ₹${s.vwap}, Vol Surge: ${s.volSurge}x, MTF: ${
@@ -176,14 +184,14 @@ export async function generateMorningResearch(
     .join('\n');
 
   const prompt = `You are the Chief Investment Risk Committee for an institutional Indian equity desk.
-Your mandate is QUALITY OVER QUANTITY — no bulk noise, and NO fixed minimum or maximum trade count. Decide purely on technical alignment, market regime, VIX, options walls, backtest edge, and news/event risks how many setups (0, 1, 2, 4, 5, or more) genuinely qualify as institutional A+ / A setups today.
+Your mandate is QUALITY OVER QUANTITY — no bulk noise, NO thin 1% or 1–2 point scalps, and NO fixed minimum or maximum trade count. Decide purely on high-earning target potential (>= 2.0% T1 / >= 3.4% T2 backed by Daily ATR expansion), technical alignment, market regime, VIX, options walls, backtest edge, and news/event risks how many setups (0, 1, 2, 4, or more) genuinely qualify today.
 
 Rules for your AI Rejection Committee review:
-1. Review every candidate in the Stage-1 Quantitative Shortlist below. Approve ONLY the setups that genuinely deserve institutional conviction today — there is NO maximum cap and NO minimum quota (set standAside=true with approvedSetups=[] if zero setups qualify).
+1. Review every candidate in the Stage-1 Quantitative Shortlist below. Approve ONLY setups with genuine high-earning swing-intraday expansion and institutional conviction — there is NO maximum cap and NO minimum quota (set standAside=true with approvedSetups=[] if zero setups qualify).
 2. Never invent new symbols outside the Quantitative Shortlist below.
 3. Any candidate marked [ALREADY_LOCKED_TODAY] should remain in approvedSetups unless an acute HIGH_EVENT_RISK news shock occurred.
-4. Reject weak or trapped setups: e.g., overhead Call Wall / Put Wall too close to Target 1, counter-sector drag, negative backtest edge, elevated event/earnings/RBI risk, missing volume confirmation, or overextended RSI chasing.
-5. For every approved setup, assign grade A+ (6/6 or exceptional alignment) or A (high conviction), and write a crisp 2-sentence institutional thesis AND a specific invalidationRule (price/VWAP/time condition that voids the trade).
+4. Reject weak, thin-margin, or trapped setups: e.g., insufficient room to T1/T2, overhead Call Wall / Put Wall blocking Target 1, counter-sector drag, negative/mediocre backtest edge, elevated event/earnings/RBI risk, missing volume confirmation, or exhausted RSI chasing.
+5. For every approved setup, assign grade A+ (6/6 and exceptional expansion) or A (high conviction), and write a crisp 2-sentence institutional thesis AND a specific invalidationRule (price/VWAP/time condition that voids the trade).
 6. For every rejected candidate from the shortlist, give a concise institutional reason why it was rejected.
 
 Live Benchmark Indices:
@@ -531,8 +539,12 @@ export async function generateDeskCommitteeReview(
           s.isLockedToday ? ' [ALREADY_LOCKED_TODAY]' : ''
         }, Score: ${s.score}, Gates: ${s.gatesPassed}/6${
           s.failedGates.length ? ` (Missed: ${s.failedGates.join(', ')})` : ''
-        }, LTP: ${s.ltp}, Entry: ${s.entryPrice}, T1: ${s.targetPrice1}, SL: ${
-          s.stopLoss
+        }, LTP: ${s.ltp}, Entry: ${s.entryPrice}, T1: ${s.targetPrice1}${
+          s.target1Pct ? ` (+${s.target1Pct.toFixed(2)}%)` : ''
+        }, T2: ${s.targetPrice2 ?? s.targetPrice1}${
+          s.target2Pct ? ` (+${s.target2Pct.toFixed(2)}%)` : ''
+        }, SL: ${s.stopLoss}, DailyATR: ${
+          s.dailyAtrPct ? `${s.dailyAtrPct.toFixed(2)}%` : 'N/A'
         }, R:R ${s.riskRewardRatio}, RSI14: ${s.rsi14}, MACD Hist: ${
           s.macdHist
         }, VWAP: ${s.vwap}, Participation/Vol: ${s.volSurge}x, MTF: ${
@@ -548,13 +560,13 @@ export async function generateDeskCommitteeReview(
     .join('\n');
 
   const prompt = `You are the Chief Risk Committee for the ${deskTitle} desk (${deskScopeNote}).
-Your mandate is QUALITY OVER QUANTITY — NEVER issue bulk consecutive trades ("ek ke bad ek trade nhi"). There is NO fixed minimum or maximum number of setups. Decide purely on setup structure, multi-timeframe alignment, VIX regime, options walls, backtest edge, and macro/news risks how many setups (0, 1, 2, 4, or more) genuinely qualify today.
+Your mandate is QUALITY OVER QUANTITY — NEVER issue bulk consecutive trades ("ek ke bad ek trade nhi") and NEVER issue thin-margin scalps. There is NO fixed minimum or maximum number of setups. Decide purely on high-earning target potential, setup structure, multi-timeframe alignment, VIX regime, options walls, backtest edge, and macro/news risks how many setups (0, 1, 2, 4, or more) genuinely qualify today.
 
 Rules:
-1. Review every candidate in the Stage-1 Quantitative Shortlist below. Approve ONLY setups with clear institutional edge — there is NO upper limit and NO minimum quota (set standAside=true and approvedSetups=[] if zero qualify).
+1. Review every candidate in the Stage-1 Quantitative Shortlist below. Approve ONLY setups with genuine high-earning follow-through and institutional edge — there is NO upper limit and NO minimum quota (set standAside=true and approvedSetups=[] if zero qualify).
 2. Never invent symbols outside the Quantitative Shortlist below.
 3. Any candidate marked [ALREADY_LOCKED_TODAY] should stay in approvedSetups unless an acute HIGH_EVENT_RISK shock occurred.
-4. Reject correlated/redundant noise or weak setups: e.g., overhead Call Wall / Put Wall too close to Target 1, negative backtest edge, counter-trend drag, low participation, or overextended chasing.
+4. Reject correlated/redundant noise, thin-margin targets, or trapped setups: e.g., overhead Call Wall / Put Wall blocking Target 1, negative/weak backtest edge, counter-trend drag, low participation, or exhausted chasing.
 5. For every approved setup, assign grade A+ or A, a concise 2-sentence institutional thesis, and a concrete invalidationRule.
 6. For every rejected candidate from the shortlist, give a concise institutional disqualification reason.
 

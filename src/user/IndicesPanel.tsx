@@ -21,6 +21,7 @@ import {
 import { PriceChart } from '../components/PriceChart';
 import { RiskCalculator } from '../components/RiskCalculator';
 import { apiRequest } from '../lib/api';
+import { getIndianMarketSessionStatus } from '../lib/marketHours';
 import { useTheme } from '../lib/theme';
 import type {
   IndexMarketQuote,
@@ -130,9 +131,13 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
     return map;
   }, [liveIndices]);
 
-  // Live 3-second tick polling across all 12 NSE/BSE indices + AI Committee updates
+  // Live 3-second tick polling across all 12 NSE/BSE indices + AI Committee updates (paused after 15:40 IST close)
   useEffect(() => {
     const timer = setInterval(async () => {
+      const session = getIndianMarketSessionStatus();
+      if (!session.isLive && !data?.researchRunning) {
+        return;
+      }
       try {
         const ticks = await apiRequest<{
           generatedAt: string;
@@ -202,7 +207,7 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
       }
     }, 3000);
     return () => clearInterval(timer);
-  }, []);
+  }, [data?.researchRunning]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -879,6 +884,9 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                             </span>
                             <span className="font-semibold text-emerald-700 dark:text-emerald-400">
                               {fmtPts(sig.targetPrice1)}
+                              <span className="ml-1 text-[10px] opacity-80">
+                                (+{(sig.target1Pct ?? (Math.abs(sig.targetPrice1 - sig.entryPrice) / Math.max(sig.entryPrice, 0.01)) * 100).toFixed(1)}%)
+                              </span>
                             </span>
                           </div>
                           <div>
@@ -887,6 +895,9 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                             </span>
                             <span className="font-semibold text-red-600 dark:text-red-400">
                               {fmtPts(sig.stopLoss)}
+                              <span className="ml-1 text-[10px] opacity-80">
+                                (-{(sig.stopLossPct ?? (Math.abs(sig.entryPrice - sig.stopLoss) / Math.max(sig.entryPrice, 0.01)) * 100).toFixed(1)}%)
+                              </span>
                             </span>
                           </div>
                         </div>
@@ -1001,19 +1012,25 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                       </div>
                     </div>
                     <div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Target 1</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Target 1 (+{(activeSignal.target1Pct ?? (Math.abs(activeSignal.targetPrice1 - activeSignal.entryPrice) / Math.max(activeSignal.entryPrice, 0.01)) * 100).toFixed(2)}%)
+                      </div>
                       <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
                         {fmtPts(activeSignal.targetPrice1)}
                       </div>
                     </div>
                     <div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Target 2</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Target 2 (+{(activeSignal.target2Pct ?? (Math.abs(activeSignal.targetPrice2 - activeSignal.entryPrice) / Math.max(activeSignal.entryPrice, 0.01)) * 100).toFixed(2)}%)
+                      </div>
                       <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
                         {fmtPts(activeSignal.targetPrice2)}
                       </div>
                     </div>
                     <div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Stop Loss</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Stop Loss (-{(activeSignal.stopLossPct ?? (Math.abs(activeSignal.entryPrice - activeSignal.stopLoss) / Math.max(activeSignal.entryPrice, 0.01)) * 100).toFixed(2)}%)
+                      </div>
                       <div className="text-base font-mono font-bold tabular-nums text-red-600 dark:text-red-400">
                         {fmtPts(activeSignal.stopLoss)}
                       </div>

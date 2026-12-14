@@ -20,6 +20,7 @@ import {
 import { PriceChart } from '../components/PriceChart';
 import { RiskCalculator } from '../components/RiskCalculator';
 import { apiRequest } from '../lib/api';
+import { getIndianMarketSessionStatus } from '../lib/marketHours';
 import { useTheme } from '../lib/theme';
 import type { MscDashboardPayload, MscQuote, MscSegment } from '../types';
 
@@ -61,7 +62,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
     try {
       const res = await apiRequest<MscDashboardPayload>('/api/market/msc');
       if (!res || !Array.isArray(res.signals)) {
-        throw new Error('MSC feed returned an incomplete response. Please retry.');
+        throw new Error('Commodities feed returned an incomplete response. Please retry.');
       }
       setData(res);
       setError(null);
@@ -75,7 +76,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
         setSelectedSymbol(null);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load MSC market data');
+      setError(err instanceof Error ? err.message : 'Unable to load Commodities market data');
     } finally {
       setLoading(false);
     }
@@ -104,9 +105,13 @@ export const MscPanel: React.FC<MscPanelProps> = ({
     }
   }, [data?.signals, selectedSymbol]);
 
-  // Live 3-second tick updates for MSC commodity benchmarks, quotes & AI committee sync
+  // Live 3-second tick updates for Commodities benchmarks & NSE stocks (freezes NSE stocks at 15:40 IST; pauses completely after MCX closes)
   useEffect(() => {
     const timer = setInterval(async () => {
+      const session = getIndianMarketSessionStatus();
+      if (!session.isLive && !session.isMcxOpen && !data?.researchRunning) {
+        return;
+      }
       try {
         const ticks = await apiRequest<{
           generatedAt: string;
@@ -176,7 +181,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
       }
     }, 3000);
     return () => clearInterval(timer);
-  }, []);
+  }, [data?.researchRunning]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -186,13 +191,13 @@ export const MscPanel: React.FC<MscPanelProps> = ({
         method: 'POST',
       });
       if (!res || !Array.isArray(res.signals)) {
-        throw new Error('MSC rescan returned an incomplete response. Please retry.');
+        throw new Error('Commodities rescan returned an incomplete response. Please retry.');
       }
       setData(res);
       setError(null);
       if (res.signals.length === 0) {
         setSelectedSymbol(null);
-        setNotice('Stand aside: 0 MSC setups met all quality & AI committee gates');
+        setNotice('Stand aside: 0 Commodities setups met all quality & AI committee gates');
       } else {
         setSelectedSymbol((prev) =>
           prev && res.signals.some((s) => s.symbol === prev)
@@ -200,13 +205,15 @@ export const MscPanel: React.FC<MscPanelProps> = ({
             : res.signals[0].symbol
         );
         setNotice(
-          `Approved ${res.signals.length} qualified MSC setup${
+          `Approved ${res.signals.length} qualified Commodities setup${
             res.signals.length === 1 ? '' : 's'
           }: ${res.signals.map((s) => s.symbol).join(', ')}`
         );
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to refresh MSC opportunities');
+      setError(
+        err instanceof Error ? err.message : 'Unable to refresh Commodities opportunities'
+      );
     } finally {
       setRefreshing(false);
     }
@@ -524,7 +531,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div>
               <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
-                Qualified MSC Setups · Quality Over Quantity ·{' '}
+                Qualified Commodities Setups · Quality Over Quantity ·{' '}
                 {mscSignals.length === 0 ? (
                   <span className="font-mono text-base text-amber-700 dark:text-amber-400">
                     0 Qualified · Stand Aside
@@ -564,8 +571,8 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                   type="text"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Search MCX, TRENT, VEDL..."
-                  aria-label="Filter MSC stocks"
+                  placeholder="Search MCX, VEDL, TRENT..."
+                  aria-label="Filter commodities"
                   className="pl-8 pr-3 py-1.5 w-48 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
                 />
               </div>
@@ -616,7 +623,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg self-start">
                 {([
-                  { key: 'ALL', label: `All MSC (${segmentCounts.ALL})` },
+                  { key: 'ALL', label: `All Commodities (${segmentCounts.ALL})` },
                   { key: 'MCX', label: `MCX & Commodities (${segmentCounts.MCX})` },
                   { key: 'MSCI', label: `MSCI India (${segmentCounts.MSCI})` },
                   { key: 'MID_SMALL', label: `Mid & Small Cap (${segmentCounts.MID_SMALL})` },
@@ -667,7 +674,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                   <span>Capital Protection Mode · Stand Aside</span>
                 </div>
                 <h3 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100">
-                  0 Qualified MSC Setups Today
+                  0 Qualified Commodities Setups Today
                 </h3>
                 <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
                   No MCX commodity-linked equities, MSCI India leaders, or Mid &amp; Small Cap counters passed all quantitative quality gates and AI risk committee verification. Skipping low-conviction choppy setups protects capital.
@@ -680,7 +687,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 rounded-lg transition-colors cursor-pointer whitespace-nowrap self-start sm:self-center shrink-0"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-                <span>{refreshing ? 'Rescanning...' : 'Rescan MSC Gates'}</span>
+                <span>{refreshing ? 'Rescanning...' : 'Rescan Commodities Gates'}</span>
               </button>
             </div>
           ) : (
@@ -689,7 +696,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                 {filteredSignals.length === 0 ? (
                   <div className="p-8 text-center space-y-3">
                     <p className="text-sm text-slate-500 dark:text-slate-400">
-                      No qualified MSC setups match the active segment or search filter.
+                      No qualified Commodities setups match the active segment or search filter.
                     </p>
                     <button
                       type="button"
@@ -709,7 +716,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                     const isBuy = sig.direction === 'BUY';
                     const q = quoteMap.get(sig.symbol);
                     const chgUp = (q?.changePct ?? 0) >= 0;
-                    const segName = sig.mscSegment ? SEGMENT_LABELS[sig.mscSegment] : 'MSC';
+                    const segName = sig.mscSegment ? SEGMENT_LABELS[sig.mscSegment] : 'Commodities';
                     const gradeLabel =
                       sig.aiGrade === 'A+'
                         ? 'A+ Sniper'
@@ -803,6 +810,9 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                             </span>
                             <span className="font-semibold text-emerald-700 dark:text-emerald-400">
                               ₹{sig.targetPrice1.toFixed(2)}
+                              <span className="ml-1 text-[10px] opacity-80">
+                                (+{(sig.target1Pct ?? (Math.abs(sig.targetPrice1 - sig.entryPrice) / Math.max(sig.entryPrice, 0.01)) * 100).toFixed(1)}%)
+                              </span>
                             </span>
                           </div>
                           <div>
@@ -811,6 +821,9 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                             </span>
                             <span className="font-semibold text-red-600 dark:text-red-400">
                               ₹{sig.stopLoss.toFixed(2)}
+                              <span className="ml-1 text-[10px] opacity-80">
+                                (-{(sig.stopLossPct ?? (Math.abs(sig.entryPrice - sig.stopLoss) / Math.max(sig.entryPrice, 0.01)) * 100).toFixed(1)}%)
+                              </span>
                             </span>
                           </div>
                         </div>
@@ -878,7 +891,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                         </span>
                       </div>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 font-mono tabular-nums">
-                        {activeSignal.mscSegment ? SEGMENT_LABELS[activeSignal.mscSegment] : 'MSC'} ·{' '}
+                        {activeSignal.mscSegment ? SEGMENT_LABELS[activeSignal.mscSegment] : 'Commodities'} ·{' '}
                         {activeSignal.sector} · RSI(14) {activeSignal.rsi14} · VWAP ₹
                         {activeSignal.vwap.toFixed(2)} · Vol {activeSignal.volSurge}x · Gates{' '}
                         {activeSignal.gatesPassed ??
@@ -914,19 +927,25 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                       </div>
                     </div>
                     <div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Target 1</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Target 1 (+{(activeSignal.target1Pct ?? (Math.abs(activeSignal.targetPrice1 - activeSignal.entryPrice) / Math.max(activeSignal.entryPrice, 0.01)) * 100).toFixed(2)}%)
+                      </div>
                       <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
                         ₹{activeSignal.targetPrice1.toFixed(2)}
                       </div>
                     </div>
                     <div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Target 2</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Target 2 (+{(activeSignal.target2Pct ?? (Math.abs(activeSignal.targetPrice2 - activeSignal.entryPrice) / Math.max(activeSignal.entryPrice, 0.01)) * 100).toFixed(2)}%)
+                      </div>
                       <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
                         ₹{activeSignal.targetPrice2.toFixed(2)}
                       </div>
                     </div>
                     <div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Stop Loss</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Stop Loss (-{(activeSignal.stopLossPct ?? (Math.abs(activeSignal.entryPrice - activeSignal.stopLoss) / Math.max(activeSignal.entryPrice, 0.01)) * 100).toFixed(2)}%)
+                      </div>
                       <div className="text-base font-mono font-bold tabular-nums text-red-600 dark:text-red-400">
                         ₹{activeSignal.stopLoss.toFixed(2)}
                       </div>
@@ -1063,7 +1082,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
 
                     <div className="space-y-1 sm:border-l sm:border-slate-100 dark:sm:border-slate-800 sm:pl-4">
                       <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
-                        MSC Relative Strength
+                        Commodities Relative Strength
                       </div>
                       <div className="text-xs font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
                         {activeSignal.sectorStatus ?? 'INLINE'} (
@@ -1071,7 +1090,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                         {(activeSignal.sectorRelativeStrength ?? 0).toFixed(2)}%)
                       </div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                        vs. MSC Basket Median
+                        vs. Commodities Median
                       </div>
                     </div>
                   </div>
@@ -1111,7 +1130,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                       AI &amp; Quantitative Rejection Log ({data.rejectedSetups!.length})
                     </h3>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                      Why scanned MSC tickers were disqualified instead of issued as bulk recommendations
+                      Why scanned commodities tickers were disqualified instead of issued as bulk recommendations
                     </p>
                   </div>
                 </div>
@@ -1205,7 +1224,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
                 <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Scanned MSC Universe Live Watchlist ({filteredQuotes.length})
+                  Scanned Commodities Live Watchlist ({filteredQuotes.length})
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   Real-time NSE prices across MCX, MSCI India &amp; Mid-Small Cap tickers · Trade calls are displayed above only when qualified
@@ -1233,7 +1252,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
                   {filteredQuotes.map((q) => {
                     const up = q.changePct >= 0;
-                    const segName = q.mscSegment ? SEGMENT_LABELS[q.mscSegment] : 'MSC';
+                    const segName = q.mscSegment ? SEGMENT_LABELS[q.mscSegment] : 'Commodities';
                     const qualifiedSig = signalBySymbol.get(q.symbol);
                     const rejectedItem = rejectionBySymbol.get(q.symbol);
 

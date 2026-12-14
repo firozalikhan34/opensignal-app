@@ -31,6 +31,8 @@ import {
   type PaperTargetMode,
   type PaperTradeRecord,
   type PaperTradeSegment,
+  type SignalOutcomeCategory,
+  type SignalOutcomeRecord,
   type SignalScope,
   type UserAlertRecord,
   type UserRecord,
@@ -104,6 +106,10 @@ interface PythonSignalItem extends Record<string, unknown> {
   targetPrice1: number;
   targetPrice2: number;
   stopLoss: number;
+  target1Pct?: number;
+  target2Pct?: number;
+  stopLossPct?: number;
+  dailyAtrPct?: number;
   riskRewardRatio?: string;
   rsi14: number;
   macdHist: number;
@@ -145,6 +151,7 @@ interface PythonAnalysisOutput {
   }>;
   verifiedHistory?: Array<{
     id: string;
+    category?: SignalOutcomeCategory;
     dateIST: string;
     entryTimeIST?: string;
     hitTimeIST?: string | null;
@@ -200,6 +207,7 @@ const VALID_ALERT_CONDITIONS = new Set([
 
 let cachedMarket: PythonAnalysisOutput | null = null;
 let cachedMarketAt = 0;
+let cachedMarketSessionKey = '';
 let marketInFlight: Promise<PythonAnalysisOutput> | null = null;
 
 interface MscAnalysisOutput {
@@ -225,11 +233,14 @@ interface MscAnalysisOutput {
   shortlistCandidates?: PythonSignalItem[];
   quantRejections?: QuantRejectionOutput[];
   totalScanned?: number;
+  verifiedHistory?: PythonAnalysisOutput['verifiedHistory'];
+  openResolutions?: PythonAnalysisOutput['openResolutions'];
   error?: string;
 }
 
 let cachedMsc: MscAnalysisOutput | null = null;
 let cachedMscAt = 0;
+let cachedMscSessionKey = '';
 let mscInFlight: Promise<MscAnalysisOutput> | null = null;
 
 interface IndicesAnalysisOutput {
@@ -255,11 +266,14 @@ interface IndicesAnalysisOutput {
   shortlistCandidates?: PythonSignalItem[];
   quantRejections?: QuantRejectionOutput[];
   totalScanned?: number;
+  verifiedHistory?: PythonAnalysisOutput['verifiedHistory'];
+  openResolutions?: PythonAnalysisOutput['openResolutions'];
   error?: string;
 }
 
 let cachedIndices: IndicesAnalysisOutput | null = null;
 let cachedIndicesAt = 0;
+let cachedIndicesSessionKey = '';
 let indicesInFlight: Promise<IndicesAnalysisOutput> | null = null;
 
 let cachedNews: MarketNewsItem[] = [];
@@ -307,6 +321,81 @@ interface LiveTickerPayload {
 const sseClients = new Set<express.Response>();
 let liveTickerTimer: ReturnType<typeof setInterval> | null = null;
 let liveTickInFlight = false;
+let lastClosedStreamBroadcastKey = '';
+
+interface IndianMarketSessionStatus {
+  isOpen: boolean;
+  mcxOpen: boolean;
+  phase: 'LIVE' | 'POST_CLOSE' | 'PRE_OPEN' | 'WEEKEND';
+  isWeekendClosed: boolean;
+  lastCloseKey: string;
+  title: string;
+  message: string;
+}
+
+function getIndianMarketSessionStatus(now = new Date()): IndianMarketSessionStatus {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    weekday: 'long',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value || '';
+  const weekdayIST = get('weekday');
+  const hourRaw = Number(get('hour'));
+  const hour = hourRaw === 24 ? 0 : hourRaw;
+  const minute = Number(get('minute'));
+  const mins = hour * 60 + minute;
+  const ymd = `${get('year')}-${get('month')}-${get('day')}`;
+  const isWeekendClosed = weekdayIST === 'Saturday' || weekdayIST === 'Sunday';
+
+  if (isWeekendClosed) {
+    return {
+      isOpen: false,
+      mcxOpen: false,
+      phase: 'WEEKEND',
+      isWeekendClosed: true,
+      lastCloseKey: `WEEKEND:${ymd}`,
+      title: `Market Closed · Today is ${weekdayIST}`,
+      message: 'NSE & BSE are closed on Saturdays and Sundays. Showing last settled closing prices.',
+    };
+  }
+  if (mins < 9 * 60) {
+    return {
+      isOpen: false,
+      mcxOpen: false,
+      phase: 'PRE_OPEN',
+      isWeekendClosed: false,
+      lastCloseKey: `PRE:${ymd}`,
+      title: 'Pre-Market · Opens 09:15 IST',
+      message: 'Showing previous session settled closing prices until 09:00 IST.',
+    };
+  }
+  if (mins >= 15 * 60 + 40) {
+    return {
+      isOpen: false,
+      mcxOpen: mins < 23 * 60 + 30,
+      phase: 'POST_CLOSE',
+      isWeekendClosed: false,
+      lastCloseKey: `POST:${ymd}`,
+      title: 'Market Closed (Settled at 15:40 IST)',
+      message: 'NSE & BSE trading closed at 15:30 IST and settled by 15:40 IST. Live ticks paused until next trading session.',
+    };
+  }
+  return {
+    isOpen: true,
+    mcxOpen: true,
+    phase: 'LIVE',
+    isWeekendClosed: false,
+    lastCloseKey: `LIVE:${ymd}`,
+    title: 'NSE & BSE Live Market Session',
+    message: 'Live quotes active (09:00–15:40 IST).',
+  };
+}
 
 function mergeIndicesWithSparkline(
   prevIndices: IndexQuoteOutput[],
@@ -340,6 +429,12 @@ function mergeIndicesWithSparkline(
 
 async function pumpLiveTickers(): Promise<void> {
   if (sseClients.size === 0 || liveTickInFlight) return;
+  const session = getIndianMarketSessionStatus();
+  // Once closed and already synced for this closed session window, do not poll or mutate prices
+  if (!session.isOpen && cachedMarket && lastClosedStreamBroadcastKey === session.lastCloseKey) {
+    return;
+  }
+
   liveTickInFlight = true;
   try {
     const store = readStore();
@@ -383,11 +478,20 @@ async function pumpLiveTickers(): Promise<void> {
           sig.ltp = t.ltp;
         }
       }
+      cachedMarketSessionKey = session.lastCloseKey;
+    }
+
+    if (!session.isOpen) {
+      lastClosedStreamBroadcastKey = session.lastCloseKey;
+    } else {
+      lastClosedStreamBroadcastKey = '';
     }
 
     const frame = `event: tick\ndata: ${JSON.stringify({
       generatedAt: res.generatedAt,
       dataSource: res.dataSource,
+      marketClosed: !session.isOpen,
+      marketSession: session,
       indices: broadcastIndices,
       quoteTicks: res.quoteTicks || [],
     })}\n\n`;
@@ -593,8 +697,14 @@ function lockAndHydrateSignals<
 
 async function getFreshMarketAnalysis(force = false, includeNews = false): Promise<PythonAnalysisOutput> {
   const now = Date.now();
-  if (!force && !includeNews && cachedMarket && now - cachedMarketAt < 15000) {
-    return cachedMarket;
+  const session = getIndianMarketSessionStatus();
+  if (!force && !includeNews && cachedMarket) {
+    if (!session.isOpen && cachedMarketSessionKey === session.lastCloseKey) {
+      return cachedMarket;
+    }
+    if (session.isOpen && now - cachedMarketAt < 15000) {
+      return cachedMarket;
+    }
   }
   if (marketInFlight && !includeNews) {
     return marketInFlight;
@@ -603,7 +713,7 @@ async function getFreshMarketAnalysis(force = false, includeNews = false): Promi
   const exec = (async () => {
     const store = readStore();
     const openSignals = store.signalHistory
-      .filter((h) => h.status === 'OPEN')
+      .filter((h) => h.status === 'OPEN' && (!h.category || h.category === 'INTRADAY'))
       .map((h) => ({
         id: h.id,
         symbol: h.symbol,
@@ -634,6 +744,7 @@ async function getFreshMarketAnalysis(force = false, includeNews = false): Promi
     }
     cachedMarket = result;
     cachedMarketAt = Date.now();
+    cachedMarketSessionKey = getIndianMarketSessionStatus().lastCloseKey;
     return result;
   })();
 
@@ -725,8 +836,33 @@ function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
     };
   }
 
-  // Fallback when AI Committee has not completed or key is unavailable: Stage-1 quantitative candidates without arbitrary count cap
-  const quantCandidates = shortlist.map((s) => ({
+  // Fallback when AI Committee has not completed or key is unavailable: surface ONLY 6/6 perfect quant setups (no thin-margin or incomplete bulk signals)
+  const lockedTodaySyms = new Set(
+    getLockedSignalsForScope('intraday_aplus').map((x) => x.symbol)
+  );
+  const eliteQuantOnly = shortlist.filter(
+    (s) => Number(s.gatesPassed || 0) >= 6 || lockedTodaySyms.has(s.symbol)
+  );
+  const eliteSymSet = new Set(eliteQuantOnly.map((s) => s.symbol));
+  const quantOnlyNotes: QuantRejectionOutput[] = shortlist
+    .filter((s) => !eliteSymSet.has(s.symbol))
+    .map((s) => ({
+      symbol: s.symbol,
+      name: s.name,
+      sector: s.sector,
+      direction: s.direction,
+      ltp: s.ltp,
+      score: Number(s.score || 0),
+      gatesPassed: Number(s.gatesPassed || 0),
+      stage: 'QUANT_GATE' as const,
+      reason:
+        (s.qualityGates || [])
+          .filter((g) => !g.passed)
+          .map((g) => `${g.label} (${g.detail})`)
+          .join(' · ') || 'Held for AI Committee confirmation (below 6/6 quant perfection)',
+    }));
+
+  const quantCandidates = eliteQuantOnly.map((s) => ({
     ...s,
     aiGrade: 'QUANT_ONLY' as const,
   }));
@@ -735,16 +871,16 @@ function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
     : lockAndHydrateSignals('intraday_aplus', quantCandidates);
 
   const verdict = researchInFlight
-    ? 'AI Trade Committee is reviewing the Stage-1 quantitative shortlist...'
+    ? 'AI Trade Committee is reviewing the Stage-1 high-earning shortlist...'
     : finalSignals.length > 0
     ? `${finalSignals.length} setup${
         finalSignals.length === 1 ? '' : 's'
-      } cleared Stage-1 quantitative gates (AI Committee review pending/unavailable).`
-    : '0 setups passed the quantitative quality gates today — stand aside.';
+      } passed all 6/6 high-earning quantitative gates (AI Committee review pending/unavailable).`
+    : '0 setups passed all 6/6 high-earning quantitative gates today — stand aside.';
 
   return {
     intradaySignals: finalSignals,
-    rejectedSetups: quantRejects,
+    rejectedSetups: [...quantOnlyNotes, ...quantRejects],
     committeeSummary: {
       mode: 'QUANT_ONLY' as const,
       totalScanned,
@@ -844,7 +980,32 @@ function buildDeskFilteredView(
     };
   }
 
-  const quantCandidates = shortlist.map((s) => ({
+  const lockedDeskSyms = new Set(
+    getLockedSignalsForScope(scope).map((x) => x.symbol)
+  );
+  const eliteDeskOnly = shortlist.filter(
+    (s) => Number(s.gatesPassed || 0) >= 6 || lockedDeskSyms.has(s.symbol)
+  );
+  const eliteDeskSet = new Set(eliteDeskOnly.map((s) => s.symbol));
+  const deskHoldNotes: QuantRejectionOutput[] = shortlist
+    .filter((s) => !eliteDeskSet.has(s.symbol))
+    .map((s) => ({
+      symbol: s.symbol,
+      name: s.name,
+      sector: s.sector,
+      direction: s.direction,
+      ltp: s.ltp,
+      score: Number(s.score || 0),
+      gatesPassed: Number(s.gatesPassed || 0),
+      stage: 'QUANT_GATE' as const,
+      reason:
+        (s.qualityGates || [])
+          .filter((g) => !g.passed)
+          .map((g) => `${g.label} (${g.detail})`)
+          .join(' · ') || 'Held for AI Committee confirmation (below 6/6 quant perfection)',
+    }));
+
+  const quantCandidates = eliteDeskOnly.map((s) => ({
     ...s,
     aiGrade: 'QUANT_ONLY' as const,
   }));
@@ -857,12 +1018,12 @@ function buildDeskFilteredView(
     : finalSignals.length > 0
     ? `${finalSignals.length} ${deskLabel} setup${
         finalSignals.length === 1 ? '' : 's'
-      } cleared Stage-1 quantitative gates (AI Committee review pending/unavailable).`
-    : `0 ${deskLabel} setups passed quantitative quality gates today — stand aside.`;
+      } passed all 6/6 high-earning quantitative gates (AI Committee review pending/unavailable).`
+    : `0 ${deskLabel} setups passed all 6/6 high-earning quantitative gates today — stand aside.`;
 
   return {
     signals: finalSignals,
-    rejectedSetups: quantRejects,
+    rejectedSetups: [...deskHoldNotes, ...quantRejects],
     committeeSummary: {
       mode: 'QUANT_ONLY' as const,
       totalScanned,
@@ -876,8 +1037,14 @@ function buildDeskFilteredView(
 
 async function getFreshMscAnalysis(force = false): Promise<MscAnalysisOutput> {
   const now = Date.now();
-  if (!force && cachedMsc && now - cachedMscAt < 15000) {
-    return cachedMsc;
+  const session = getIndianMarketSessionStatus();
+  if (!force && cachedMsc) {
+    if (!session.isOpen && !session.mcxOpen && cachedMscSessionKey === session.lastCloseKey) {
+      return cachedMsc;
+    }
+    if (now - cachedMscAt < 15000) {
+      return cachedMsc;
+    }
   }
   if (mscInFlight && !force) {
     return mscInFlight;
@@ -885,17 +1052,34 @@ async function getFreshMscAnalysis(force = false): Promise<MscAnalysisOutput> {
 
   const exec = (async () => {
     const store = readStore();
+    const openSignals = store.signalHistory
+      .filter((h) => h.status === 'OPEN' && h.category === 'COMMODITIES')
+      .map((h) => ({
+        id: h.id,
+        symbol: h.symbol,
+        direction: h.direction,
+        entryPrice: h.entryPrice,
+        targetPrice1: h.targetPrice1,
+        targetPrice2: h.targetPrice2,
+        stopLoss: h.stopLoss,
+        status: h.status,
+        hitLevel: h.hitLevel,
+        hitPrice: h.hitPrice,
+        createdAt: h.createdAt,
+      }));
     const lockedSignals = getLockedSignalsForScope('msc_aplus');
     const result = await runPythonEngine<MscAnalysisOutput>({
       command: 'fetch_msc_and_analyze',
       brokers: store.brokers,
+      openSignals,
       lockedSignals,
     });
     if (!result.ok) {
-      throw new Error(result.error || 'MSC analysis failed');
+      throw new Error(result.error || 'Commodities analysis failed');
     }
     cachedMsc = result;
     cachedMscAt = Date.now();
+    cachedMscSessionKey = getIndianMarketSessionStatus().lastCloseKey;
     return result;
   })();
 
@@ -914,8 +1098,14 @@ async function getFreshMscAnalysis(force = false): Promise<MscAnalysisOutput> {
 
 async function getFreshIndicesAnalysis(force = false): Promise<IndicesAnalysisOutput> {
   const now = Date.now();
-  if (!force && cachedIndices && now - cachedIndicesAt < 15000) {
-    return cachedIndices;
+  const session = getIndianMarketSessionStatus();
+  if (!force && cachedIndices) {
+    if (!session.isOpen && cachedIndicesSessionKey === session.lastCloseKey) {
+      return cachedIndices;
+    }
+    if (session.isOpen && now - cachedIndicesAt < 15000) {
+      return cachedIndices;
+    }
   }
   if (indicesInFlight && !force) {
     return indicesInFlight;
@@ -923,10 +1113,26 @@ async function getFreshIndicesAnalysis(force = false): Promise<IndicesAnalysisOu
 
   const exec = (async () => {
     const store = readStore();
+    const openSignals = store.signalHistory
+      .filter((h) => h.status === 'OPEN' && h.category === 'INDICES')
+      .map((h) => ({
+        id: h.id,
+        symbol: h.symbol,
+        direction: h.direction,
+        entryPrice: h.entryPrice,
+        targetPrice1: h.targetPrice1,
+        targetPrice2: h.targetPrice2,
+        stopLoss: h.stopLoss,
+        status: h.status,
+        hitLevel: h.hitLevel,
+        hitPrice: h.hitPrice,
+        createdAt: h.createdAt,
+      }));
     const lockedSignals = getLockedSignalsForScope('indices_aplus');
     const result = await runPythonEngine<IndicesAnalysisOutput>({
       command: 'fetch_indices_and_analyze',
       brokers: store.brokers,
+      openSignals,
       lockedSignals,
     });
     if (!result.ok) {
@@ -934,6 +1140,7 @@ async function getFreshIndicesAnalysis(force = false): Promise<IndicesAnalysisOu
     }
     cachedIndices = result;
     cachedIndicesAt = Date.now();
+    cachedIndicesSessionKey = getIndianMarketSessionStatus().lastCloseKey;
     return result;
   })();
 
@@ -962,8 +1169,12 @@ function mapCandidatesForCommittee(
     ltp: s.ltp,
     entryPrice: s.entryPrice,
     targetPrice1: s.targetPrice1,
+    targetPrice2: s.targetPrice2,
     stopLoss: s.stopLoss,
-    riskRewardRatio: String(s.riskRewardRatio || '1 : 1.5'),
+    target1Pct: s.target1Pct,
+    target2Pct: s.target2Pct,
+    dailyAtrPct: s.dailyAtrPct,
+    riskRewardRatio: String(s.riskRewardRatio || '1 : 2.1'),
     score: Number(s.score || 0),
     gatesPassed: Number(s.gatesPassed || 0),
     failedGates: (s.qualityGates || [])
@@ -1097,8 +1308,12 @@ async function runBackgroundResearchPipeline(forceMarket = false, manualTrigger 
           ltp: s.ltp,
           entryPrice: s.entryPrice,
           targetPrice1: s.targetPrice1,
+          targetPrice2: s.targetPrice2,
           stopLoss: s.stopLoss,
-          riskRewardRatio: String(s.riskRewardRatio || '1 : 1.8'),
+          target1Pct: s.target1Pct,
+          target2Pct: s.target2Pct,
+          dailyAtrPct: s.dailyAtrPct,
+          riskRewardRatio: String(s.riskRewardRatio || '1 : 2.1'),
           score: Number(s.score || 0),
           gatesPassed: Number(s.gatesPassed || 0),
           failedGates: (s.qualityGates || [])
@@ -1237,51 +1452,133 @@ function formatShortTimeIST(isoOrDate?: string | Date | null): string {
   });
 }
 
+interface DeskSyncInput {
+  category: SignalOutcomeCategory;
+  signals: PythonSignalItem[];
+  quotes: Array<Record<string, unknown> & { symbol: string; ltp: number; name?: string; sector?: string }>;
+  openResolutions?: PythonAnalysisOutput['openResolutions'];
+  verifiedHistory?: PythonAnalysisOutput['verifiedHistory'];
+}
+
 function syncSignalTrackRecord(market: PythonAnalysisOutput) {
+  const desks: DeskSyncInput[] = [
+    {
+      category: 'INTRADAY',
+      signals: market.intradaySignals,
+      quotes: market.quotes,
+      openResolutions: market.openResolutions,
+      verifiedHistory: market.verifiedHistory,
+    },
+  ];
+
+  if (cachedIndices) {
+    const idxFiltered = buildDeskFilteredView(
+      'indices_aplus',
+      'Indices',
+      cachedIndices,
+      cachedIndicesBrief,
+      Boolean(indicesResearchInFlight)
+    );
+    desks.push({
+      category: 'INDICES',
+      signals: idxFiltered.signals,
+      quotes: cachedIndices.quotes,
+      openResolutions: cachedIndices.openResolutions,
+      verifiedHistory: cachedIndices.verifiedHistory,
+    });
+  }
+
+  if (cachedMsc) {
+    const mscFiltered = buildDeskFilteredView(
+      'msc_aplus',
+      'Commodities',
+      cachedMsc,
+      cachedMscBrief,
+      Boolean(mscResearchInFlight)
+    );
+    desks.push({
+      category: 'COMMODITIES',
+      signals: mscFiltered.signals,
+      quotes: cachedMsc.quotes,
+      openResolutions: cachedMsc.openResolutions,
+      verifiedHistory: cachedMsc.verifiedHistory,
+    });
+  }
+
+  return syncDesksIntoSignalTrackRecord(desks);
+}
+
+function syncDesksIntoSignalTrackRecord(desks: DeskSyncInput[]) {
   const store = readStore();
   const dateIST = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
-  const quotesBySym = new Map(market.quotes.map((q) => [q.symbol, q]));
   let changed = false;
 
-  // Record today's intraday signals (10 BUY + 10 SELL) once per dateIST + symbol + direction
-  for (const sig of market.intradaySignals) {
-    const exists = store.signalHistory.some(
-      (h) => h.dateIST === dateIST && h.symbol === sig.symbol && h.direction === sig.direction
-    );
-    if (!exists) {
-      const createdIso = sig.generatedAt || new Date().toISOString();
-      store.signalHistory.unshift({
-        id: `sig_${crypto.randomBytes(4).toString('hex')}`,
-        dateIST,
-        entryTimeIST: formatShortTimeIST(createdIso),
-        hitTimeIST: null,
-        symbol: sig.symbol,
-        name: sig.name,
-        sector: sig.sector,
-        direction: sig.direction,
-        entryPrice: sig.entryPrice,
-        targetPrice1: sig.targetPrice1,
-        targetPrice2: sig.targetPrice2,
-        stopLoss: sig.stopLoss,
-        backtestWinRate: sig.backtest?.winRatePct ?? 55,
-        score: sig.score,
-        conviction: sig.conviction,
-        status: 'OPEN',
-        hitLevel: null,
-        hitPrice: null,
-        gainPct: null,
-        returnR: null,
-        createdAt: createdIso,
-        resolvedAt: null,
-        source: 'LIVE',
-      });
-      changed = true;
+  const quotesByCategory = new Map<SignalOutcomeCategory, Map<string, { symbol: string; ltp: number; name?: string; sector?: string }>>();
+  const globalQuotesBySym = new Map<string, { symbol: string; ltp: number; name?: string; sector?: string }>();
+  const combinedResMap = new Map<string, NonNullable<PythonAnalysisOutput['openResolutions']>[number]>();
+
+  for (const desk of desks) {
+    const catQuoteMap = new Map<string, { symbol: string; ltp: number; name?: string; sector?: string }>();
+    for (const q of desk.quotes || []) {
+      catQuoteMap.set(q.symbol, q);
+      if (!globalQuotesBySym.has(q.symbol)) {
+        globalQuotesBySym.set(q.symbol, q);
+      }
+    }
+    quotesByCategory.set(desk.category, catQuoteMap);
+
+    for (const r of desk.openResolutions || []) {
+      combinedResMap.set(r.id, r);
+    }
+
+    for (const sig of desk.signals || []) {
+      const exists = store.signalHistory.some(
+        (h) =>
+          h.dateIST === dateIST &&
+          h.symbol === sig.symbol &&
+          h.direction === sig.direction &&
+          (h.category || 'INTRADAY') === desk.category
+      );
+      if (!exists) {
+        const createdIso = sig.generatedAt || new Date().toISOString();
+        store.signalHistory.unshift({
+          id: `sig_${crypto.randomBytes(4).toString('hex')}`,
+          category: desk.category,
+          dateIST,
+          entryTimeIST: formatShortTimeIST(createdIso),
+          hitTimeIST: null,
+          symbol: sig.symbol,
+          name: sig.name,
+          sector: sig.sector,
+          direction: sig.direction,
+          entryPrice: sig.entryPrice,
+          targetPrice1: sig.targetPrice1,
+          targetPrice2: sig.targetPrice2,
+          stopLoss: sig.stopLoss,
+          backtestWinRate: sig.backtest?.winRatePct ?? 55,
+          score: sig.score,
+          conviction: sig.conviction,
+          status: 'OPEN',
+          hitLevel: null,
+          hitPrice: null,
+          gainPct: null,
+          returnR: null,
+          createdAt: createdIso,
+          resolvedAt: null,
+          source: 'LIVE',
+        });
+        changed = true;
+      }
     }
   }
 
-  // Apply historical 15m NSE candle resolutions for open signals
-  const resMap = new Map((market.openResolutions || []).map((r) => [r.id, r]));
+  // Apply historical 15m candle resolutions & backfill metadata for open signals
   for (const item of store.signalHistory) {
+    const cat: SignalOutcomeCategory = item.category || 'INTRADAY';
+    if (!item.category) {
+      item.category = 'INTRADAY';
+      changed = true;
+    }
     if (!item.source) {
       item.source = 'LIVE';
       changed = true;
@@ -1290,7 +1587,8 @@ function syncSignalTrackRecord(market: PythonAnalysisOutput) {
       item.entryTimeIST = formatShortTimeIST(item.createdAt);
       changed = true;
     }
-    const qMeta = quotesBySym.get(item.symbol) as { name?: string; sector?: string } | undefined;
+    const qMeta =
+      quotesByCategory.get(cat)?.get(item.symbol) || globalQuotesBySym.get(item.symbol);
     if (!item.name && qMeta?.name) {
       item.name = qMeta.name;
       changed = true;
@@ -1300,7 +1598,7 @@ function syncSignalTrackRecord(market: PythonAnalysisOutput) {
       changed = true;
     }
 
-    const res = resMap.get(item.id);
+    const res = combinedResMap.get(item.id);
     if (res && item.status === 'OPEN') {
       item.status = res.status;
       item.hitLevel = res.hitLevel || (res.status === 'TARGET_HIT' ? 'TARGET_1' : 'STOP_LOSS');
@@ -1316,8 +1614,9 @@ function syncSignalTrackRecord(market: PythonAnalysisOutput) {
   // Evaluate open outcomes (and Target 1 -> Target 2 extensions) against live market LTP
   for (const item of store.signalHistory) {
     if (item.status === 'SL_HIT') continue;
-    const q = quotesBySym.get(item.symbol);
-    if (!q) continue;
+    const cat: SignalOutcomeCategory = item.category || 'INTRADAY';
+    const q = quotesByCategory.get(cat)?.get(item.symbol) || globalQuotesBySym.get(item.symbol);
+    if (!q || q.ltp <= 0) continue;
     const ltp = q.ltp;
     const riskUnit = Math.max(Math.abs(item.entryPrice - item.stopLoss), 0.01);
     const t2 =
@@ -1396,7 +1695,7 @@ function syncSignalTrackRecord(market: PythonAnalysisOutput) {
     }
   }
 
-  store.signalHistory = store.signalHistory.slice(0, 200);
+  store.signalHistory = store.signalHistory.slice(0, 400);
   if (changed) {
     writeStore(store);
   }
@@ -1422,11 +1721,22 @@ function syncSignalTrackRecord(market: PythonAnalysisOutput) {
   const winRatePct =
     resolved.length > 0 ? Number(((targetHits / resolved.length) * 100).toFixed(1)) : null;
 
-  const verifiedHistory = market.verifiedHistory || [];
+  const verifiedHistory = desks
+    .flatMap((d) =>
+      (d.verifiedHistory || []).map((v) => ({
+        ...v,
+        category: v.category || d.category,
+      }))
+    )
+    .sort((a, b) => {
+      const tsA = Date.parse(a.resolvedAt || a.createdAt || '') || 0;
+      const tsB = Date.parse(b.resolvedAt || b.createdAt || '') || 0;
+      return tsB - tsA;
+    });
   const verifiedTargetHits = verifiedHistory.filter((h) => h.status === 'TARGET_HIT').length;
 
   return {
-    history: store.signalHistory.slice(0, 100),
+    history: store.signalHistory.slice(0, 250),
     verifiedHistory,
     summary: {
       totalTracked: store.signalHistory.length,
@@ -1466,6 +1776,9 @@ async function ensurePaperMarketCaches(): Promise<Map<string, PaperMarketLookupI
   }
   if (!cachedIndices) {
     tasks.push(getFreshIndicesAnalysis(false).catch(() => null));
+  }
+  if (!cachedMsc) {
+    tasks.push(getFreshMscAnalysis(false).catch(() => null));
   }
   if (tasks.length > 0) {
     await Promise.all(tasks);
@@ -1512,6 +1825,37 @@ async function ensurePaperMarketCaches(): Promise<Map<string, PaperMarketLookupI
           },
         });
       }
+    }
+  }
+
+  if (cachedMsc) {
+    const filteredMsc = buildDeskFilteredView(
+      'msc_aplus',
+      'Commodities',
+      cachedMsc,
+      cachedMscBrief,
+      Boolean(mscResearchInFlight)
+    );
+    const mscSigMap = new Map(filteredMsc.signals.map((s) => [s.symbol, s]));
+    for (const q of cachedMsc.quotes) {
+      if (map.has(q.symbol) && !mscSigMap.has(q.symbol)) continue;
+      const s = mscSigMap.get(q.symbol);
+      map.set(q.symbol, {
+        symbol: q.symbol,
+        name: q.name,
+        segment: 'COMMODITY',
+        ltp: Number(q.ltp || 0),
+        signal: s
+          ? {
+              direction: s.direction,
+              entryPrice: Number(s.entryPrice ?? q.ltp),
+              targetPrice1: Number(s.targetPrice1 ?? q.ltp),
+              targetPrice2: Number(s.targetPrice2 ?? s.targetPrice1 ?? q.ltp),
+              stopLoss: Number(s.stopLoss ?? q.ltp),
+              signalTimeIST: s.signalTimeIST,
+            }
+          : undefined,
+      });
     }
   }
 
@@ -1589,12 +1933,22 @@ function decoratePaperTrade(
   const liveLtp = livePriceMap.get(trade.symbol)?.ltp || trade.exitPrice || trade.entryPrice;
   const evalPrice = trade.status === 'OPEN' ? liveLtp : trade.exitPrice ?? liveLtp;
   const { pnl, pnlPct } = computeTradePnl(trade.direction, trade.entryPrice, evalPrice, trade.qty);
+  const investedAmount = trade.investedAmount ?? Number((trade.entryPrice * trade.qty).toFixed(2));
+  const exitValue =
+    trade.status === 'OPEN'
+      ? null
+      : trade.exitValue ?? Number(((trade.exitPrice ?? evalPrice) * trade.qty).toFixed(2));
+  const currentValue = Number((evalPrice * trade.qty).toFixed(2));
+
   return {
     ...trade,
+    investedAmount,
+    exitValue,
     livePrice: Number(liveLtp.toFixed(2)),
     unrealizedPnl: trade.status === 'OPEN' ? pnl : 0,
     unrealizedPnlPct: trade.status === 'OPEN' ? pnlPct : 0,
-    investedValue: Number((trade.entryPrice * trade.qty).toFixed(2)),
+    investedValue: investedAmount,
+    currentValue,
   };
 }
 
@@ -1648,8 +2002,12 @@ function buildPaperPortfolioForUser(
           ltp,
           trade.qty
         );
+        const exitPrice = Number(ltp.toFixed(2));
         trade.status = targetHit ? 'TARGET_HIT' : 'SL_HIT';
-        trade.exitPrice = Number(ltp.toFixed(2));
+        trade.exitPrice = exitPrice;
+        trade.investedAmount =
+          trade.investedAmount ?? Number((trade.entryPrice * trade.qty).toFixed(2));
+        trade.exitValue = Number((exitPrice * trade.qty).toFixed(2));
         trade.realizedPnl = pnl;
         trade.realizedPnlPct = pnlPct;
         trade.closedAt = nowIso;
@@ -1672,11 +2030,14 @@ function buildPaperPortfolioForUser(
     .filter((t) => t.status !== 'OPEN')
     .map((t) => decoratePaperTrade(t, livePriceMap));
 
+  // Active-session trades compute live margin & session equity; archived trades stay in Saved History
+  const sessionClosedTrades = closedTrades.filter((t) => !t.archivedSession);
+
   const usedMargin = Number(
-    openTrades.reduce((acc, t) => acc + t.investedValue, 0).toFixed(2)
+    openTrades.reduce((acc, t) => acc + t.investedAmount, 0).toFixed(2)
   );
   const realizedPnl = Number(
-    closedTrades.reduce((acc, t) => acc + (t.realizedPnl ?? 0), 0).toFixed(2)
+    sessionClosedTrades.reduce((acc, t) => acc + (t.realizedPnl ?? 0), 0).toFixed(2)
   );
   const unrealizedPnl = Number(
     openTrades.reduce((acc, t) => acc + t.unrealizedPnl, 0).toFixed(2)
@@ -1687,11 +2048,24 @@ function buildPaperPortfolioForUser(
   const totalEquity = Number(
     (account.startingCapital + realizedPnl + unrealizedPnl).toFixed(2)
   );
-  const wins = closedTrades.filter((t) => (t.realizedPnl ?? 0) > 0).length;
-  const losses = closedTrades.filter((t) => (t.realizedPnl ?? 0) <= 0).length;
+  const wins = sessionClosedTrades.filter((t) => (t.realizedPnl ?? 0) > 0).length;
+  const losses = sessionClosedTrades.filter((t) => (t.realizedPnl ?? 0) <= 0).length;
   const winRatePct =
+    sessionClosedTrades.length > 0
+      ? Number(((wins / sessionClosedTrades.length) * 100).toFixed(1))
+      : null;
+
+  const allTimeInvested = Number(
+    closedTrades.reduce((acc, t) => acc + t.investedAmount, 0).toFixed(2)
+  );
+  const allTimePnl = Number(
+    closedTrades.reduce((acc, t) => acc + (t.realizedPnl ?? 0), 0).toFixed(2)
+  );
+  const allTimeWins = closedTrades.filter((t) => (t.realizedPnl ?? 0) > 0).length;
+  const allTimeLosses = closedTrades.filter((t) => (t.realizedPnl ?? 0) <= 0).length;
+  const allTimeWinRate =
     closedTrades.length > 0
-      ? Number(((wins / closedTrades.length) * 100).toFixed(1))
+      ? Number(((allTimeWins / closedTrades.length) * 100).toFixed(1))
       : null;
 
   return {
@@ -1703,10 +2077,18 @@ function buildPaperPortfolioForUser(
       unrealizedPnl,
       totalEquity,
       openCount: openTrades.length,
-      closedCount: closedTrades.length,
+      closedCount: sessionClosedTrades.length,
       wins,
       losses,
       winRatePct,
+    },
+    historySummary: {
+      totalClosedTrades: closedTrades.length,
+      totalInvestedAmount: allTimeInvested,
+      cumulativeRealizedPnl: allTimePnl,
+      wins: allTimeWins,
+      losses: allTimeLosses,
+      winRatePct: allTimeWinRate,
     },
     openTrades,
     closedTrades,
@@ -1770,7 +2152,11 @@ async function startServer() {
   // Market & Signal Dashboard routes
   app.get('/api/market/dashboard', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const market = await getFreshMarketAnalysis(false, cachedNews.length === 0);
+      const [market] = await Promise.all([
+        getFreshMarketAnalysis(false, cachedNews.length === 0),
+        cachedIndices ? Promise.resolve(cachedIndices) : getFreshIndicesAnalysis(false).catch(() => null),
+        cachedMsc ? Promise.resolve(cachedMsc) : getFreshMscAnalysis(false).catch(() => null),
+      ]);
       if (!cachedBrief && !researchInFlight && Date.now() >= geminiCooldownUntil) {
         await runBackgroundResearchPipeline(false, false);
       }
@@ -1784,6 +2170,7 @@ async function startServer() {
       res.json({
         generatedAt: market.generatedAt,
         dataSource: market.dataSource,
+        marketClosed: !getIndianMarketSessionStatus().isOpen,
         vixRegime: market.vixRegime,
         sectorRotation: market.sectorRotation || [],
         signalTrackRecord,
@@ -1817,6 +2204,7 @@ async function startServer() {
       res.json({
         generatedAt: market.generatedAt,
         dataSource: market.dataSource,
+        marketClosed: !getIndianMarketSessionStatus().isOpen,
         vixRegime: market.vixRegime,
         sectorRotation: market.sectorRotation || [],
         signalTrackRecord,
@@ -1845,6 +2233,7 @@ async function startServer() {
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
+    const session = getIndianMarketSessionStatus();
     sseClients.add(res);
     ensureLiveTickerLoop();
 
@@ -1852,6 +2241,8 @@ async function startServer() {
       const initPayload = {
         generatedAt: cachedMarket.generatedAt,
         dataSource: cachedMarket.dataSource,
+        marketClosed: !session.isOpen,
+        marketSession: session,
         indices: cachedMarket.indices || [],
         quoteTicks: cachedMarket.quotes.map((q) => ({
           symbol: q.symbol,
@@ -1865,6 +2256,9 @@ async function startServer() {
         })),
       };
       res.write(`event: tick\ndata: ${JSON.stringify(initPayload)}\n\n`);
+      if (!session.isOpen) {
+        lastClosedStreamBroadcastKey = session.lastCloseKey;
+      }
     } else {
       void pumpLiveTickers();
     }
@@ -1953,7 +2347,7 @@ async function startServer() {
     }
   });
 
-  // MSC (MCX Commodities, MSCI India & Mid-Small Cap) Dashboard Routes
+  // Commodities (MCX Commodities, MSCI India & Mid-Small Cap) Dashboard Routes
   app.get('/api/market/msc', requireAuth, async (_req, res) => {
     try {
       const msc = await getFreshMscAnalysis(false);
@@ -1962,11 +2356,20 @@ async function startServer() {
       }
       const filtered = buildDeskFilteredView(
         'msc_aplus',
-        'MSC',
+        'Commodities',
         msc,
         cachedMscBrief,
         Boolean(mscResearchInFlight)
       );
+      syncDesksIntoSignalTrackRecord([
+        {
+          category: 'COMMODITIES',
+          signals: filtered.signals,
+          quotes: msc.quotes,
+          openResolutions: msc.openResolutions,
+          verifiedHistory: msc.verifiedHistory,
+        },
+      ]);
       res.json({
         generatedAt: msc.generatedAt,
         dataSource: msc.dataSource,
@@ -1981,7 +2384,7 @@ async function startServer() {
       });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to load MSC market data',
+        error: err instanceof Error ? err.message : 'Failed to load Commodities market data',
       });
     }
   });
@@ -1992,11 +2395,20 @@ async function startServer() {
       const msc = await getFreshMscAnalysis(false);
       const filtered = buildDeskFilteredView(
         'msc_aplus',
-        'MSC',
+        'Commodities',
         msc,
         cachedMscBrief,
         Boolean(mscResearchInFlight)
       );
+      syncDesksIntoSignalTrackRecord([
+        {
+          category: 'COMMODITIES',
+          signals: filtered.signals,
+          quotes: msc.quotes,
+          openResolutions: msc.openResolutions,
+          verifiedHistory: msc.verifiedHistory,
+        },
+      ]);
       res.json({
         generatedAt: msc.generatedAt,
         dataSource: msc.dataSource,
@@ -2011,15 +2423,51 @@ async function startServer() {
       });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to refresh MSC opportunities',
+        error: err instanceof Error ? err.message : 'Failed to refresh Commodities opportunities',
       });
     }
   });
 
   app.get('/api/market/msc/ticks', requireAuth, async (_req, res) => {
     try {
+      const session = getIndianMarketSessionStatus();
+      if (!session.isOpen && !session.mcxOpen && cachedMsc && cachedMscSessionKey === session.lastCloseKey) {
+        const filteredFrozen = buildDeskFilteredView(
+          'msc_aplus',
+          'Commodities',
+          cachedMsc,
+          cachedMscBrief,
+          Boolean(mscResearchInFlight)
+        );
+        res.json({
+          generatedAt: cachedMsc.generatedAt,
+          dataSource: cachedMsc.dataSource,
+          marketClosed: true,
+          mcxOpen: false,
+          benchmarks: cachedMsc.benchmarks || [],
+          quoteTicks: cachedMsc.quotes.map((q) => ({
+            symbol: q.symbol,
+            ltp: q.ltp,
+            prevClose: Number((q as Record<string, unknown>).prevClose ?? q.ltp),
+            change: q.change,
+            changePct: q.changePct,
+            high: q.high,
+            low: q.low,
+            volume: q.volume,
+          })),
+          signals: filteredFrozen.signals,
+          rejectedSetups: filteredFrozen.rejectedSetups,
+          committeeSummary: filteredFrozen.committeeSummary,
+          briefError: cachedMscBriefError,
+          researchRunning: Boolean(mscResearchInFlight),
+        });
+        return;
+      }
+
       const tickRes = await runPythonEngine<{
         ok: boolean;
+        marketOpen?: boolean;
+        mcxOpen?: boolean;
         generatedAt: string;
         dataSource: string;
         benchmarks: Array<IndexQuoteOutput & { unit?: string }>;
@@ -2042,32 +2490,35 @@ async function startServer() {
             tickRes.benchmarks
           );
         }
-        const tickMap = new Map((tickRes.quoteTicks || []).map((t) => [t.symbol, t]));
-        for (const q of cachedMsc.quotes) {
-          const t = tickMap.get(q.symbol);
-          if (t) {
-            q.ltp = t.ltp;
-            q.change = t.change;
-            q.changePct = t.changePct;
-            q.high = t.high;
-            q.low = t.low;
-            if (t.volume > 0) q.volume = t.volume;
+        if (session.isOpen) {
+          const tickMap = new Map((tickRes.quoteTicks || []).map((t) => [t.symbol, t]));
+          for (const q of cachedMsc.quotes) {
+            const t = tickMap.get(q.symbol);
+            if (t) {
+              q.ltp = t.ltp;
+              q.change = t.change;
+              q.changePct = t.changePct;
+              q.high = t.high;
+              q.low = t.low;
+              if (t.volume > 0) q.volume = t.volume;
+            }
           }
-        }
-        for (const sig of cachedMsc.shortlistCandidates || cachedMsc.signals || []) {
-          const t = tickMap.get(sig.symbol);
-          if (t) {
-            sig.ltp = t.ltp;
+          for (const sig of cachedMsc.shortlistCandidates || cachedMsc.signals || []) {
+            const t = tickMap.get(sig.symbol);
+            if (t) {
+              sig.ltp = t.ltp;
+            }
           }
         }
         cachedMsc.generatedAt = tickRes.generatedAt;
         if (tickRes.dataSource) cachedMsc.dataSource = tickRes.dataSource;
+        cachedMscSessionKey = session.lastCloseKey;
       }
 
       const filtered = cachedMsc
         ? buildDeskFilteredView(
             'msc_aplus',
-            'MSC',
+            'Commodities',
             cachedMsc,
             cachedMscBrief,
             Boolean(mscResearchInFlight)
@@ -2077,6 +2528,8 @@ async function startServer() {
       res.json({
         generatedAt: tickRes.generatedAt,
         dataSource: tickRes.dataSource,
+        marketClosed: !session.isOpen,
+        mcxOpen: session.mcxOpen,
         benchmarks: cachedMsc?.benchmarks || tickRes.benchmarks || [],
         quoteTicks: tickRes.quoteTicks || [],
         signals: filtered?.signals,
@@ -2087,7 +2540,7 @@ async function startServer() {
       });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'MSC tick update failed',
+        error: err instanceof Error ? err.message : 'Commodities tick update failed',
       });
     }
   });
@@ -2106,6 +2559,15 @@ async function startServer() {
         cachedIndicesBrief,
         Boolean(indicesResearchInFlight)
       );
+      syncDesksIntoSignalTrackRecord([
+        {
+          category: 'INDICES',
+          signals: filtered.signals,
+          quotes: idx.quotes,
+          openResolutions: idx.openResolutions,
+          verifiedHistory: idx.verifiedHistory,
+        },
+      ]);
       res.json({
         generatedAt: idx.generatedAt,
         dataSource: idx.dataSource,
@@ -2136,6 +2598,15 @@ async function startServer() {
         cachedIndicesBrief,
         Boolean(indicesResearchInFlight)
       );
+      syncDesksIntoSignalTrackRecord([
+        {
+          category: 'INDICES',
+          signals: filtered.signals,
+          quotes: idx.quotes,
+          openResolutions: idx.openResolutions,
+          verifiedHistory: idx.verifiedHistory,
+        },
+      ]);
       res.json({
         generatedAt: idx.generatedAt,
         dataSource: idx.dataSource,
@@ -2157,6 +2628,39 @@ async function startServer() {
 
   app.get('/api/market/indices/ticks', requireAuth, async (_req, res) => {
     try {
+      const session = getIndianMarketSessionStatus();
+      if (!session.isOpen && cachedIndices && cachedIndicesSessionKey === session.lastCloseKey) {
+        const filteredFrozen = buildDeskFilteredView(
+          'indices_aplus',
+          'Indices',
+          cachedIndices,
+          cachedIndicesBrief,
+          Boolean(indicesResearchInFlight)
+        );
+        res.json({
+          generatedAt: cachedIndices.generatedAt,
+          dataSource: cachedIndices.dataSource,
+          marketClosed: true,
+          benchmarks: cachedIndices.benchmarks || [],
+          quoteTicks: cachedIndices.quotes.map((q) => ({
+            symbol: q.symbol,
+            ltp: q.ltp,
+            prevClose: Number((q as Record<string, unknown>).prevClose ?? q.ltp),
+            change: q.change,
+            changePct: q.changePct,
+            high: q.high,
+            low: q.low,
+            volume: q.volume,
+          })),
+          signals: filteredFrozen.signals,
+          rejectedSetups: filteredFrozen.rejectedSetups,
+          committeeSummary: filteredFrozen.committeeSummary,
+          briefError: cachedIndicesBriefError,
+          researchRunning: Boolean(indicesResearchInFlight),
+        });
+        return;
+      }
+
       const store = readStore();
       const tickRes = await runPythonEngine<{
         ok: boolean;
@@ -2208,6 +2712,7 @@ async function startServer() {
         }
         cachedIndices.generatedAt = tickRes.generatedAt;
         if (tickRes.dataSource) cachedIndices.dataSource = tickRes.dataSource;
+        cachedIndicesSessionKey = session.lastCloseKey;
       }
 
       const filtered = cachedIndices
@@ -2223,6 +2728,7 @@ async function startServer() {
       res.json({
         generatedAt: tickRes.generatedAt,
         dataSource: tickRes.dataSource,
+        marketClosed: !session.isOpen,
         benchmarks: cachedIndices?.benchmarks || tickRes.benchmarks || [],
         quoteTicks: tickRes.quoteTicks || [],
         signals: filtered?.signals,
@@ -2334,7 +2840,7 @@ async function startServer() {
       const symbol = String(req.body?.symbol || '').trim().toUpperCase();
       const direction = req.body?.direction === 'SELL' ? 'SELL' : 'BUY';
       const qtyRaw = Number(req.body?.qty ?? 0);
-      const qty = Math.floor(qtyRaw);
+      const investAmountRaw = Number(req.body?.investAmount ?? 0);
       const entryMode: PaperEntryMode =
         req.body?.entryMode === 'SIGNAL_ENTRY' ? 'SIGNAL_ENTRY' : 'LIVE';
       const targetMode: PaperTargetMode =
@@ -2345,11 +2851,7 @@ async function startServer() {
           : 'TARGET_1';
 
       if (!symbol) {
-        res.status(400).json({ error: 'Select a valid stock or index symbol' });
-        return;
-      }
-      if (!Number.isFinite(qtyRaw) || qty < 1 || qty > 100000) {
-        res.status(400).json({ error: 'Quantity must be a whole number between 1 and 1,00,000' });
+        res.status(400).json({ error: 'Select a valid stock, index, or commodity symbol' });
         return;
       }
 
@@ -2369,6 +2871,18 @@ async function startServer() {
           ? Number(signalRef.entryPrice.toFixed(2))
           : Number(instrument.ltp.toFixed(2));
 
+      const qty =
+        Number.isFinite(qtyRaw) && qtyRaw >= 1
+          ? Math.floor(qtyRaw)
+          : Number.isFinite(investAmountRaw) && investAmountRaw > 0
+          ? Math.max(1, Math.floor(investAmountRaw / Math.max(entryPrice, 0.01)))
+          : 0;
+
+      if (qty < 1 || qty > 100000) {
+        res.status(400).json({ error: 'Quantity must be a whole number between 1 and 1,00,000' });
+        return;
+      }
+
       const defaultT1 =
         signalRef && signalRef.direction === direction && signalRef.targetPrice1 > 0
           ? signalRef.targetPrice1
@@ -2382,14 +2896,14 @@ async function startServer() {
           ? signalRef.stopLoss
           : Number((direction === 'BUY' ? entryPrice * 0.99 : entryPrice * 1.01).toFixed(2));
 
-      let targetPrice =
+      const targetPrice =
         targetMode === 'TARGET_2'
           ? defaultT2
           : targetMode === 'CUSTOM' && Number(req.body?.customTargetPrice) > 0
           ? Number(Number(req.body.customTargetPrice).toFixed(2))
           : defaultT1;
 
-      let stopLoss =
+      const stopLoss =
         Number(req.body?.stopLoss) > 0
           ? Number(Number(req.body.stopLoss).toFixed(2))
           : defaultSl;
@@ -2422,29 +2936,35 @@ async function startServer() {
         }
       }
 
-      const requiredMargin = Number((entryPrice * qty).toFixed(2));
-      if (requiredMargin > preCheck.account.availableBalance) {
+      const investedAmount = Number((entryPrice * qty).toFixed(2));
+      if (investedAmount > preCheck.account.availableBalance) {
         const maxQty = Math.floor(preCheck.account.availableBalance / Math.max(entryPrice, 0.01));
         res.status(400).json({
-          error: `Insufficient virtual balance (need ₹${requiredMargin.toLocaleString('en-IN')}, available ₹${preCheck.account.availableBalance.toLocaleString('en-IN')}). Max qty: ${maxQty}.`,
+          error: `Insufficient virtual balance (need ₹${investedAmount.toLocaleString('en-IN')}, available ₹${preCheck.account.availableBalance.toLocaleString('en-IN')}). Max qty: ${maxQty}.`,
         });
         return;
       }
+
+      const segment: PaperTradeSegment =
+        req.body?.segment === 'INDEX' || instrument.segment === 'INDEX'
+          ? 'INDEX'
+          : req.body?.segment === 'COMMODITY' || instrument.segment === 'COMMODITY'
+          ? 'COMMODITY'
+          : 'STOCK';
 
       const nowIso = new Date().toISOString();
       const record: PaperTradeRecord = {
         id: `pt_${crypto.randomBytes(5).toString('hex')}`,
         userId: req.authUser!.id,
-        segment:
-          req.body?.segment === 'INDEX' || instrument.segment === 'INDEX'
-            ? 'INDEX'
-            : 'STOCK',
+        segment,
         symbol: instrument.symbol,
         name: instrument.name,
         direction,
         qty,
         entryMode,
         entryPrice,
+        investedAmount,
+        exitValue: null,
         openedLtp: Number(instrument.ltp.toFixed(2)),
         targetMode,
         targetPrice,
@@ -2455,6 +2975,7 @@ async function startServer() {
         exitPrice: null,
         realizedPnl: null,
         realizedPnlPct: null,
+        archivedSession: false,
         signalTimeIST: signalRef?.signalTimeIST,
         openedAt: nowIso,
         openedAtIST: formatShortTimeIST(nowIso),
@@ -2464,11 +2985,11 @@ async function startServer() {
 
       const store = readStore();
       store.paperTrades.unshift(record);
-      // Cap stored history per user at 200 entries
+      // Retain up to 500 historical paper trades per user
       const otherUsers = store.paperTrades.filter((t) => t.userId !== req.authUser!.id);
       const thisUser = store.paperTrades
         .filter((t) => t.userId === req.authUser!.id)
-        .slice(0, 200);
+        .slice(0, 500);
       store.paperTrades = [...thisUser, ...otherUsers];
       writeStore(store);
 
@@ -2514,6 +3035,9 @@ async function startServer() {
 
       trade.status = 'CLOSED_MANUAL';
       trade.exitPrice = exitPrice;
+      trade.investedAmount =
+        trade.investedAmount ?? Number((trade.entryPrice * trade.qty).toFixed(2));
+      trade.exitValue = Number((exitPrice * trade.qty).toFixed(2));
       trade.realizedPnl = pnl;
       trade.realizedPnlPct = pnlPct;
       trade.closedAt = nowIso;
@@ -2532,10 +3056,37 @@ async function startServer() {
     }
   });
 
+  app.delete('/api/paper-trading/orders/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const store = readStore();
+      const idx = store.paperTrades.findIndex(
+        (t) => t.id === req.params.id && t.userId === req.authUser!.id
+      );
+      if (idx === -1) {
+        res.status(404).json({ error: 'Paper trade history entry not found' });
+        return;
+      }
+      if (store.paperTrades[idx].status === 'OPEN') {
+        res.status(400).json({ error: 'Close an open position before removing it from history' });
+        return;
+      }
+      store.paperTrades.splice(idx, 1);
+      writeStore(store);
+
+      const livePriceMap = await ensurePaperMarketCaches();
+      const portfolio = buildPaperPortfolioForUser(req.authUser!.id, livePriceMap);
+      res.json({ portfolio });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to delete paper trade history entry',
+      });
+    }
+  });
+
   app.post('/api/paper-trading/reset', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const requestedCapital = Number(req.body?.startingCapital ?? DEFAULT_PAPER_CAPITAL);
-      const clearTrades = req.body?.clearTrades !== false;
+      const clearTrades = req.body?.clearTrades === true;
       if (
         !Number.isFinite(requestedCapital) ||
         requestedCapital < 50000 ||
@@ -2547,6 +3098,7 @@ async function startServer() {
         return;
       }
 
+      const livePriceMap = await ensurePaperMarketCaches();
       const store = readStore();
       const nowIso = new Date().toISOString();
       const accIdx = store.paperAccounts.findIndex((a) => a.userId === req.authUser!.id);
@@ -2563,10 +3115,34 @@ async function startServer() {
 
       if (clearTrades) {
         store.paperTrades = store.paperTrades.filter((t) => t.userId !== req.authUser!.id);
+      } else {
+        // Close any still-open positions at live LTP and archive past session trades so all history remains saved
+        for (const trade of store.paperTrades) {
+          if (trade.userId !== req.authUser!.id) continue;
+          if (trade.status === 'OPEN') {
+            const liveLtp = livePriceMap.get(trade.symbol)?.ltp || trade.entryPrice;
+            const exitPrice = Number(liveLtp.toFixed(2));
+            const { pnl, pnlPct } = computeTradePnl(
+              trade.direction,
+              trade.entryPrice,
+              exitPrice,
+              trade.qty
+            );
+            trade.status = 'CLOSED_MANUAL';
+            trade.exitPrice = exitPrice;
+            trade.investedAmount =
+              trade.investedAmount ?? Number((trade.entryPrice * trade.qty).toFixed(2));
+            trade.exitValue = Number((exitPrice * trade.qty).toFixed(2));
+            trade.realizedPnl = pnl;
+            trade.realizedPnlPct = pnlPct;
+            trade.closedAt = nowIso;
+            trade.closedAtIST = formatShortTimeIST(nowIso);
+          }
+          trade.archivedSession = true;
+        }
       }
       writeStore(store);
 
-      const livePriceMap = await ensurePaperMarketCaches();
       const portfolio = buildPaperPortfolioForUser(req.authUser!.id, livePriceMap);
       res.json({ portfolio });
     } catch (err) {

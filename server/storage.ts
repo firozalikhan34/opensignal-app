@@ -108,8 +108,11 @@ export interface MorningBrief {
   }>;
 }
 
+export type SignalOutcomeCategory = 'INTRADAY' | 'INDICES' | 'COMMODITIES';
+
 export interface SignalOutcomeRecord {
   id: string;
+  category?: SignalOutcomeCategory;
   dateIST: string;
   entryTimeIST?: string;
   hitTimeIST?: string | null;
@@ -172,7 +175,7 @@ export interface LockedSignalRecord {
   signalTimeIST: string;
 }
 
-export type PaperTradeSegment = 'STOCK' | 'INDEX';
+export type PaperTradeSegment = 'STOCK' | 'INDEX' | 'COMMODITY';
 export type PaperTargetMode = 'TARGET_1' | 'TARGET_2' | 'CUSTOM';
 export type PaperEntryMode = 'LIVE' | 'SIGNAL_ENTRY';
 export type PaperTradeStatus = 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'CLOSED_MANUAL';
@@ -193,6 +196,8 @@ export interface PaperTradeRecord {
   qty: number;
   entryMode: PaperEntryMode;
   entryPrice: number;
+  investedAmount?: number;
+  exitValue?: number | null;
   openedLtp: number;
   targetMode: PaperTargetMode;
   targetPrice: number;
@@ -203,6 +208,7 @@ export interface PaperTradeRecord {
   exitPrice: number | null;
   realizedPnl: number | null;
   realizedPnlPct: number | null;
+  archivedSession?: boolean;
   signalTimeIST?: string;
   openedAt: string;
   openedAtIST: string;

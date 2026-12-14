@@ -98,6 +98,10 @@ export interface IntradaySignal {
   targetPrice1: number;
   targetPrice2: number;
   stopLoss: number;
+  target1Pct?: number;
+  target2Pct?: number;
+  stopLossPct?: number;
+  dailyAtrPct?: number;
   riskRewardRatio: string;
   atr14: number;
   vwap: number;
@@ -245,8 +249,11 @@ export interface SectorRotationItem {
   status: 'LEADING' | 'LAGGING' | 'INLINE';
 }
 
+export type SignalOutcomeCategory = 'INTRADAY' | 'INDICES' | 'COMMODITIES';
+
 export interface SignalOutcomeItem {
   id: string;
+  category?: SignalOutcomeCategory;
   dateIST: string;
   entryTimeIST?: string;
   hitTimeIST?: string | null;
@@ -416,7 +423,7 @@ export interface AdminOverview {
   }>;
 }
 
-export type PaperTradeSegment = 'STOCK' | 'INDEX';
+export type PaperTradeSegment = 'STOCK' | 'INDEX' | 'COMMODITY';
 export type PaperTargetMode = 'TARGET_1' | 'TARGET_2' | 'CUSTOM';
 export type PaperEntryMode = 'LIVE' | 'SIGNAL_ENTRY';
 export type PaperTradeStatus = 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'CLOSED_MANUAL';
@@ -431,6 +438,8 @@ export interface PaperTradeItem {
   qty: number;
   entryMode: PaperEntryMode;
   entryPrice: number;
+  investedAmount: number;
+  exitValue: number | null;
   targetMode: PaperTargetMode;
   targetPrice: number;
   targetPrice1: number;
@@ -440,6 +449,7 @@ export interface PaperTradeItem {
   exitPrice: number | null;
   realizedPnl: number | null;
   realizedPnlPct: number | null;
+  archivedSession?: boolean;
   signalTimeIST?: string;
   openedAt: string;
   openedAtIST: string;
@@ -449,6 +459,7 @@ export interface PaperTradeItem {
   unrealizedPnl: number;
   unrealizedPnlPct: number;
   investedValue: number;
+  currentValue: number;
 }
 
 export interface PaperPortfolioPayload {
@@ -461,6 +472,14 @@ export interface PaperPortfolioPayload {
     totalEquity: number;
     openCount: number;
     closedCount: number;
+    wins: number;
+    losses: number;
+    winRatePct: number | null;
+  };
+  historySummary: {
+    totalClosedTrades: number;
+    totalInvestedAmount: number;
+    cumulativeRealizedPnl: number;
     wins: number;
     losses: number;
     winRatePct: number | null;

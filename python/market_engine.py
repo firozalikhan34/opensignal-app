@@ -11,9 +11,11 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import statistics
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -23,6 +25,106 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 
 IST = timezone(timedelta(hours=5, minutes=30))
+_CLOSED_CACHE_LOCK = threading.Lock()
+_CLOSED_CACHE_PATH = "/tmp/signaldesk_closed_market_v1.json"
+
+
+def is_indian_equity_market_open(now_dt=None):
+    """NSE/BSE regular + post-close settlement session: Mon-Fri 09:00 to 15:40 IST."""
+    dt = now_dt or datetime.now(tz=IST)
+    if dt.weekday() >= 5:
+        return False
+    mins = dt.hour * 60 + dt.minute
+    return (9 * 60) <= mins < (15 * 60 + 40)
+
+
+def is_mcx_commodity_market_open(now_dt=None):
+    """MCX commodity parity hours: Mon-Fri 09:00 to 23:30 IST."""
+    dt = now_dt or datetime.now(tz=IST)
+    if dt.weekday() >= 5:
+        return False
+    mins = dt.hour * 60 + dt.minute
+    return (9 * 60) <= mins < (23 * 60 + 30)
+
+
+def last_nse_session_close_dt(now_dt=None):
+    """Return 15:30 IST of the most recently completed NSE/BSE trading day."""
+    dt = now_dt or datetime.now(tz=IST)
+    target = dt.replace(hour=15, minute=30, second=0, microsecond=0)
+    if dt.weekday() >= 5:
+        target -= timedelta(days=dt.weekday() - 4)
+    elif (dt.hour * 60 + dt.minute) < (9 * 60):
+        target -= timedelta(days=3 if dt.weekday() == 0 else 1)
+    return target
+
+
+def _is_nse_bse_ticker(ticker):
+    t = (ticker or "").upper()
+    if t.endswith((".NS", ".BO")):
+        return True
+    if t.startswith(("^NSE", "^BSE", "^CNX", "^NIFTY", "^INDIAVIX")):
+        return True
+    return False
+
+
+def _closed_session_key(ticker):
+    now_dt = datetime.now(tz=IST)
+    if _is_nse_bse_ticker(ticker):
+        if is_indian_equity_market_open(now_dt):
+            return None
+        return f"NSE:{last_nse_session_close_dt(now_dt).strftime('%Y-%m-%d')}"
+    if is_mcx_commodity_market_open(now_dt):
+        return None
+    return f"MCX:{last_nse_session_close_dt(now_dt).strftime('%Y-%m-%d')}"
+
+
+def _read_closed_cache_entry(session_key, cache_key):
+    if not session_key:
+        return None
+    with _CLOSED_CACHE_LOCK:
+        try:
+            with open(_CLOSED_CACHE_PATH, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            bucket = data.get(session_key) or {}
+            val = bucket.get(cache_key)
+            return json.loads(json.dumps(val)) if val is not None else None
+        except Exception:
+            return None
+
+
+def _write_closed_cache_entry(session_key, cache_key, value, settled_ticker=None):
+    if not session_key or value is None:
+        return
+    with _CLOSED_CACHE_LOCK:
+        try:
+            try:
+                with open(_CLOSED_CACHE_PATH, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if not isinstance(data, dict):
+                    data = {}
+            except Exception:
+                data = {}
+            # Retain only active closed session buckets
+            prefix = session_key.split(":")[0] + ":"
+            for existing_key in list(data.keys()):
+                if existing_key.startswith(prefix) and existing_key != session_key:
+                    data.pop(existing_key, None)
+            bucket = data.setdefault(session_key, {})
+            bucket[cache_key] = value
+            if settled_ticker and f"settled:{settled_ticker}" not in bucket and "ltp" in value:
+                bucket[f"settled:{settled_ticker}"] = {
+                    "ltp": value["ltp"],
+                    "prevClose": value.get("prevClose", value["ltp"]),
+                    "dayHigh": value.get("dayHigh", value.get("high", value["ltp"])),
+                    "dayLow": value.get("dayLow", value.get("low", value["ltp"])),
+                }
+            tmp_path = f"{_CLOSED_CACHE_PATH}.{os.getpid()}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.replace(tmp_path, _CLOSED_CACHE_PATH)
+        except Exception:
+            pass
+
 
 INDICES = [
     {
@@ -811,6 +913,13 @@ def fetch_angelone_quotes(angel_cfg):
 
 def fetch_yahoo_candles(symbol, interval="15m", range_str="5d", raw_ticker=None):
     ticker = raw_ticker if raw_ticker else f"{symbol}.NS"
+    session_key = _closed_session_key(ticker)
+    cache_key = f"candles:{ticker}:{interval}:{range_str}"
+    if session_key:
+        cached = _read_closed_cache_entry(session_key, cache_key)
+        if cached:
+            return cached
+
     res = None
     last_err = None
     for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
@@ -864,13 +973,23 @@ def fetch_yahoo_candles(symbol, interval="15m", range_str="5d", raw_ticker=None)
     ltp = float(meta.get("regularMarketPrice") or candles[-1]["close"])
     day_high = float(meta.get("regularMarketDayHigh") or max(c["high"] for c in candles[-20:]))
     day_low = float(meta.get("regularMarketDayLow") or min(c["low"] for c in candles[-20:]))
-    return {
+    payload = {
         "candles": candles,
         "ltp": round(ltp, 2),
         "prevClose": round(prev_close, 2),
         "dayHigh": round(day_high, 2),
         "dayLow": round(day_low, 2),
     }
+    if session_key:
+        settled = _read_closed_cache_entry(session_key, f"settled:{ticker}")
+        if settled:
+            payload["ltp"] = settled["ltp"]
+            payload["prevClose"] = settled["prevClose"]
+            payload["dayHigh"] = max(payload["dayHigh"], settled.get("dayHigh", payload["ltp"]))
+            payload["dayLow"] = min(payload["dayLow"], settled.get("dayLow", payload["ltp"]))
+            candles[-1]["close"] = settled["ltp"]
+        _write_closed_cache_entry(session_key, cache_key, payload, settled_ticker=ticker)
+    return payload
 
 
 def aggregate_hourly_candles(candles_15m):
@@ -1036,9 +1155,14 @@ def generate_deterministic_candles(item, count=60, mode="intraday"):
     """Deterministic OHLCV series anchored to NSE reference prices when offline."""
     sym = item["symbol"]
     base = float(item["basePrice"])
-    now = int(time.time())
-    bucket = now // 300  # shifts gently every 5m while keeping intraday structure coherent
-    day_seed = int(datetime.now(tz=IST).strftime("%Y%m%d"))
+    market_open = is_indian_equity_market_open()
+    if market_open:
+        now = int(time.time())
+        day_seed = int(datetime.now(tz=IST).strftime("%Y%m%d"))
+    else:
+        close_dt = last_nse_session_close_dt()
+        now = int(close_dt.timestamp())
+        day_seed = int(close_dt.strftime("%Y%m%d"))
     seed_bytes = hashlib.sha256(f"{sym}:{day_seed}:{mode}".encode()).digest()
     bias = ((seed_bytes[0] / 255.0) - 0.46) * 0.0022  # slight directional drift
     vol_scale = 0.0038 if mode == "intraday" else 0.0115
@@ -1052,9 +1176,9 @@ def generate_deterministic_candles(item, count=60, mode="intraday"):
         r1 = (h[0] / 255.0) - 0.5
         r2 = h[1] / 255.0
         r3 = h[2] / 255.0
-        # Live micro-tick on last candle
+        # Live micro-tick ONLY during active trading session; frozen after market close
         micro = 0.0
-        if i == count - 1:
+        if i == count - 1 and market_open:
             mh = hashlib.sha256(f"{sym}:{now // 5}".encode()).digest()
             micro = ((mh[0] / 255.0) - 0.5) * 0.0024
 
@@ -1234,12 +1358,14 @@ def fetch_upstox_option_chain(upstox_cfg, instrument_key):
         return None
 
 
-def compute_option_structure(ltp, vwap, r1, s1, rsi14, vol_surge, live_chain=None):
+def compute_option_structure(ltp, vwap, r1, s1, rsi14, vol_surge, live_chain=None, r2=None, s2=None):
     if live_chain:
         return live_chain
     step = compute_strike_step(ltp)
-    call_wall = math.ceil(max(r1, ltp * 1.012) / step) * step
-    put_wall = math.floor(min(s1, ltp * 0.988) / step) * step
+    res_anchor = max(r1, r2) if r2 is not None else r1
+    sup_anchor = min(s1, s2) if s2 is not None else s1
+    call_wall = math.ceil(max(res_anchor, ltp * 1.015) / step) * step
+    put_wall = math.floor(min(sup_anchor, ltp * 0.985) / step) * step
     max_pain = round(vwap / step) * step
     # Estimate put-call balance from price-vs-VWAP & RSI structure
     pcr_est = round(max(0.55, min(1.65, 1.0 + ((rsi14 - 50.0) / 100.0) + (0.08 if ltp > vwap else -0.08))), 2)
@@ -1254,8 +1380,31 @@ def compute_option_structure(ltp, vwap, r1, s1, rsi14, vol_surge, live_chain=Non
     }
 
 
-def run_walkforward_backtest(candles, sl_mult=1.05, tgt_mult=1.85, item=None):
-    """Walk-forward simulation on recent historical intraday bars to calibrate win rate & capture verified target hits."""
+def compute_high_earning_levels(entry, direction, atr14_15m, daily_atr, sl_mult, is_index=False):
+    safe_15m = max(atr14_15m, entry * (0.0032 if is_index else 0.0060))
+    eff_daily = daily_atr if daily_atr > 0 else safe_15m * 4.5
+    if is_index:
+        sl_dist = max(sl_mult * safe_15m, 0.34 * eff_daily, entry * 0.0046)
+        t1_dist = max(0.78 * eff_daily, sl_dist * 2.12, entry * 0.0100)
+        t2_dist = max(1.28 * eff_daily, t1_dist * 1.65, entry * 0.0170)
+    else:
+        sl_dist = max(sl_mult * safe_15m, 0.36 * eff_daily, entry * 0.0088)
+        t1_dist = max(0.84 * eff_daily, sl_dist * 2.12, entry * 0.0200)
+        t2_dist = max(1.42 * eff_daily, t1_dist * 1.68, entry * 0.0340)
+
+    if direction == "BUY":
+        stop_loss = round(entry - sl_dist, 2)
+        target1 = round(entry + t1_dist, 2)
+        target2 = round(entry + t2_dist, 2)
+    else:
+        stop_loss = round(entry + sl_dist, 2)
+        target1 = round(entry - t1_dist, 2)
+        target2 = round(entry - t2_dist, 2)
+    return stop_loss, target1, target2, sl_dist, t1_dist, t2_dist
+
+
+def run_walkforward_backtest(candles, sl_mult=1.05, tgt_mult=1.85, item=None, daily_atr=0.0, is_index=False):
+    """Walk-forward simulation on recent historical intraday bars to calibrate win rate & capture verified high-earning target hits."""
     if len(candles) < 34:
         return {
             "tradesTested": 0,
@@ -1270,41 +1419,54 @@ def run_walkforward_backtest(candles, sl_mult=1.05, tgt_mult=1.85, item=None):
     closes = [c["close"] for c in candles]
     ema9 = compute_ema(closes, 9)
     ema21 = compute_ema(closes, 21)
+    ema50 = compute_ema(closes, 50)
 
     wins = 0
     losses = 0
     total_r = 0.0
     raw_trades = []
     i = 26
-    while i < len(candles) - 4:
+    while i < len(candles) - 6:
         sub_closes = closes[: i + 1]
         rsi_val = compute_rsi(sub_closes, 14)
         _, _, hist = compute_macd(sub_closes)
-        atr_val = max(compute_atr(candles[: i + 1], 14), closes[i] * 0.005)
+        atr_15m = compute_atr(candles[: i + 1], 14)
+        vwap_sub = compute_vwap(candles[max(0, i - 19): i + 1])
         entry = round(closes[i], 2)
 
+        vols_hist = [c["volume"] for c in candles[max(0, i - 16): i] if c.get("volume", 0) > 0]
+        cur_vol = candles[i].get("volume", 0)
+        vol_ok = True
+        if vols_hist and cur_vol > 0:
+            vol_ok = cur_vol >= (statistics.mean(vols_hist) * 1.15)
+
         signal_dir = None
-        if ema9[i] > ema21[i] and hist > 0 and 45 <= rsi_val <= 69:
+        if (
+            vol_ok
+            and ema9[i] > ema21[i]
+            and entry >= vwap_sub
+            and entry >= ema50[i]
+            and hist > 0
+            and 46 <= rsi_val <= 68
+        ):
             signal_dir = "BUY"
-        elif ema9[i] < ema21[i] and hist < 0 and 31 <= rsi_val <= 55:
+        elif (
+            vol_ok
+            and ema9[i] < ema21[i]
+            and entry <= vwap_sub
+            and entry <= ema50[i]
+            and hist < 0
+            and 32 <= rsi_val <= 54
+        ):
             signal_dir = "SELL"
 
         if not signal_dir:
             i += 1
             continue
 
-        sl_dist = sl_mult * atr_val
-        t1_dist = tgt_mult * atr_val
-        t2_dist = (tgt_mult + 1.0) * atr_val
-
-        if signal_dir == "BUY":
-            stop_loss = round(entry - sl_dist, 2)
-            target1 = round(entry + t1_dist, 2)
-            target2 = round(entry + t2_dist, 2)
-        else:
-            stop_loss = round(entry + sl_dist, 2)
-            target1 = round(entry - t1_dist, 2)
-            target2 = round(entry - t2_dist, 2)
+        stop_loss, target1, target2, sl_dist, t1_dist, t2_dist = compute_high_earning_levels(
+            entry, signal_dir, atr_15m, daily_atr, sl_mult, is_index=is_index
+        )
 
         outcome_r = None
         status = None
@@ -1312,7 +1474,7 @@ def run_walkforward_backtest(candles, sl_mult=1.05, tgt_mult=1.85, item=None):
         hit_price = None
         hit_bar_ts = None
 
-        for j in range(i + 1, min(len(candles), i + 12)):
+        for j in range(i + 1, min(len(candles), i + 32)):
             bar = candles[j]
             if signal_dir == "BUY":
                 if bar["low"] <= stop_loss:
@@ -1363,7 +1525,7 @@ def run_walkforward_backtest(candles, sl_mult=1.05, tgt_mult=1.85, item=None):
                     hit_bar_ts = bar["ts"]
 
         if outcome_r is None:
-            final_c = candles[min(len(candles) - 1, i + 11)]["close"]
+            final_c = candles[min(len(candles) - 1, i + 31)]["close"]
             diff = (final_c - entry) if signal_dir == "BUY" else (entry - final_c)
             outcome_r = round(diff / sl_dist, 2)
 
@@ -1463,6 +1625,9 @@ def build_direction_setup(
     chart_bars,
     sl_mult,
     tgt_mult,
+    daily_atr=0.0,
+    score_spread=0.0,
+    is_index=False,
 ):
     adj_score = raw_score
     if setup_dir == "BUY" and opt_chain["pcr"] >= 1.05:
@@ -1471,22 +1636,17 @@ def build_direction_setup(
         adj_score += 0.6
 
     calibrated_score = round(adj_score * backtest_summary["calibrationWeight"], 2)
-    conviction = "HIGH" if calibrated_score >= 8.2 else "MODERATE"
+    conviction = "HIGH" if calibrated_score >= 11.2 else "MODERATE"
 
-    safe_atr = max(atr14, ltp * 0.0055)
     entry = round(ltp, 2)
-    if setup_dir == "BUY":
-        stop_loss = round(entry - (sl_mult * safe_atr), 2)
-        target1 = round(entry + (tgt_mult * safe_atr), 2)
-        target2 = round(entry + ((tgt_mult + 1.0) * safe_atr), 2)
-    else:
-        stop_loss = round(entry + (sl_mult * safe_atr), 2)
-        target1 = round(entry - (tgt_mult * safe_atr), 2)
-        target2 = round(entry - ((tgt_mult + 1.0) * safe_atr), 2)
-
-    risk_amt = max(abs(entry - stop_loss), 0.01)
-    reward_amt = abs(target1 - entry)
-    rr_ratio = round(reward_amt / risk_amt, 2)
+    stop_loss, target1, target2, risk_amt, reward_amt, _ = compute_high_earning_levels(
+        entry, setup_dir, atr14, daily_atr, sl_mult, is_index=is_index
+    )
+    rr_ratio = round(reward_amt / max(risk_amt, 0.01), 2)
+    t1_pct = round((abs(target1 - entry) / max(entry, 0.01)) * 100.0, 2)
+    t2_pct = round((abs(target2 - entry) / max(entry, 0.01)) * 100.0, 2)
+    sl_pct = round((abs(entry - stop_loss) / max(entry, 0.01)) * 100.0, 2)
+    daily_atr_pct = round((daily_atr / max(entry, 0.01)) * 100.0, 2) if daily_atr > 0 else round(t1_pct * 1.15, 2)
 
     clean_reasons = list(reasons)
     if setup_dir == "BUY":
@@ -1520,6 +1680,12 @@ def build_direction_setup(
         "targetPrice1": target1,
         "targetPrice2": target2,
         "stopLoss": stop_loss,
+        "target1Pct": t1_pct,
+        "target2Pct": t2_pct,
+        "stopLossPct": sl_pct,
+        "dailyAtrPct": daily_atr_pct,
+        "scoreSpread": round(score_spread, 2),
+        "isIndex": is_index,
         "riskRewardRatio": f"1 : {rr_ratio:.1f}",
         "atr14": atr14,
         "vwap": vwap,
@@ -1621,6 +1787,8 @@ def analyze_stock(item, intraday_data, hourly_data, daily_data, vix_regime, brok
     d_ema50 = compute_ema(d_closes, min(50, len(d_closes)))[-1]
     d_ema20 = compute_ema(d_closes, min(20, len(d_closes)))[-1]
     d_rsi = compute_rsi(d_closes, 14)
+    daily_atr = compute_atr(d_candles, 14)
+    is_index = bool(item.get("indexSegment"))
 
     tf15m = "BULLISH" if (ema9[-1] > ema21[-1] and ltp >= vwap) else "BEARISH" if (ema9[-1] < ema21[-1] and ltp <= vwap) else "NEUTRAL"
     tf1h = "BULLISH" if (h_ema9 > h_ema21 and ltp >= h_ema50) else "BEARISH" if (h_ema9 < h_ema21 and ltp < h_ema50) else "NEUTRAL"
@@ -1628,8 +1796,11 @@ def analyze_stock(item, intraday_data, hourly_data, daily_data, vix_regime, brok
 
     ref_day = d_candles[-2] if len(d_candles) >= 2 else d_candles[-1]
     pp = round((ref_day["high"] + ref_day["low"] + ref_day["close"]) / 3.0, 2)
+    day_rng = max(0.0, ref_day["high"] - ref_day["low"])
     r1 = round(2 * pp - ref_day["low"], 2)
     s1 = round(2 * pp - ref_day["high"], 2)
+    r2 = round(pp + day_rng, 2)
+    s2 = round(pp - day_rng, 2)
 
     # Quantitative Intraday Signal Scoring (both sides tracked cleanly)
     bull_score = 0.0
@@ -1690,17 +1861,20 @@ def analyze_stock(item, intraday_data, hourly_data, daily_data, vix_regime, brok
     bear_mtf = sum(1 for t in (tf15m, tf1h, tf1d) if t == "BEARISH")
     bull_score += bull_mtf * 0.85
     bear_score += bear_mtf * 0.85
+    score_spread = abs(bull_score - bear_score)
 
     primary_direction = "BUY" if bull_score >= bear_score else "SELL"
 
     # Option Chain / Strike Wall Confirmation
     live_chain = fetch_upstox_option_chain(upstox_cfg, item.get("upstoxKey"))
-    opt_chain = compute_option_structure(ltp, vwap, r1, s1, rsi14, vol_surge, live_chain)
+    opt_chain = compute_option_structure(ltp, vwap, r1, s1, rsi14, vol_surge, live_chain, r2=r2, s2=s2)
 
-    # Walk-Forward Backtest Calibration + Historical Verified Trades
+    # Walk-Forward Backtest Calibration + Historical Verified Trades (aligned with High-Earning targets)
     sl_mult = vix_regime["slMultiplier"]
-    tgt_mult = 2.15 if vix_regime["regime"] == "HIGH_VOL" else 1.85
-    bt_full = run_walkforward_backtest(candles, sl_mult=sl_mult, tgt_mult=tgt_mult, item=item)
+    tgt_mult = 2.65 if vix_regime["regime"] == "HIGH_VOL" else 2.40
+    bt_full = run_walkforward_backtest(
+        candles, sl_mult=sl_mult, tgt_mult=tgt_mult, item=item, daily_atr=daily_atr, is_index=is_index
+    )
     verified_trades = bt_full.pop("verifiedTrades", [])
     backtest_summary = bt_full
 
@@ -1724,12 +1898,14 @@ def analyze_stock(item, intraday_data, hourly_data, daily_data, vix_regime, brok
         tf15m, tf1h, tf1d, ltp, vwap, rsi14, macd_hist,
         ema9[-1], ema21[-1], vol_surge, atr14, r1, s1, bb_upper, bb_lower,
         opt_chain, backtest_summary, chart_bars, sl_mult, tgt_mult,
+        daily_atr=daily_atr, score_spread=score_spread, is_index=is_index,
     )
     sell_setup = build_direction_setup(
         item, "SELL", bear_score, bear_reasons, bear_mtf,
         tf15m, tf1h, tf1d, ltp, vwap, rsi14, macd_hist,
         ema9[-1], ema21[-1], vol_surge, atr14, r1, s1, bb_upper, bb_lower,
         opt_chain, backtest_summary, chart_bars, sl_mult, tgt_mult,
+        daily_atr=daily_atr, score_spread=score_spread, is_index=is_index,
     )
 
     period_high = max(c["high"] for c in d_candles)
@@ -1956,11 +2132,13 @@ def evaluate_open_signals_against_candles(open_signals, candles_by_symbol):
     return resolutions
 
 
-def evaluate_quality_gates(setup, rs_label="NIFTY", vol_label="Volume ≥ 1.15x", vol_unit="20-bar avg"):
+def evaluate_quality_gates(setup, rs_label="NIFTY", vol_label="Volume ≥ 1.45x", vol_unit="20-bar avg"):
     direction = setup.get("direction", "BUY")
     mtf_obj = setup.get("mtf") or {}
     aligned = int(mtf_obj.get("alignedCount") or 0)
     score = float(setup.get("score") or 0.0)
+    score_spread = float(setup.get("scoreSpread") or 0.0)
+    rsi14 = float(setup.get("rsi14") or 50.0)
     vol_surge = float(setup.get("volSurge") or 0.0)
     sec_status = setup.get("sectorStatus") or "INLINE"
     sec_rs = float(setup.get("sectorRelativeStrength") or 0.0)
@@ -1974,21 +2152,47 @@ def evaluate_quality_gates(setup, rs_label="NIFTY", vol_label="Volume ≥ 1.15x"
     t1 = float(setup.get("targetPrice1") or 0.0)
     sl = float(setup.get("stopLoss") or 0.0)
     rr_val = abs(t1 - entry) / max(abs(entry - sl), 0.01)
+    is_index = bool(setup.get("isIndex") or setup.get("indexSegment"))
+    t1_pct = float(setup.get("target1Pct") or (abs(t1 - entry) / max(entry, 0.01) * 100.0))
+    daily_atr_pct = float(setup.get("dailyAtrPct") or 0.0)
+
+    min_vol = 1.35 if "Range" in vol_label else 1.45
+    min_t1_pct = 1.00 if is_index else 2.00
+    min_atr_pct = 1.15 if is_index else 1.95
+    rsi_sweet = (44.0 <= rsi14 <= 69.0) if direction == "BUY" else (31.0 <= rsi14 <= 56.0)
 
     g1_pass = aligned == 3
-    g2_pass = score >= 8.0
-    g3_pass = vol_surge >= 1.15
+    g2_pass = score >= 11.2 and score_spread >= 4.2 and rsi_sweet
+    g3_pass = vol_surge >= min_vol
     g4_pass = (
-        (direction == "BUY" and sec_status != "LAGGING" and sec_rs >= -0.05)
-        or (direction == "SELL" and sec_status != "LEADING" and sec_rs <= 0.05)
+        (direction == "BUY" and sec_status != "LAGGING" and sec_rs >= 0.10)
+        or (direction == "SELL" and sec_status != "LEADING" and sec_rs <= -0.10)
     )
-    g5_pass = bt_win >= 52.0 and bt_avg_r > 0.0
+    g5_pass = bt_win >= 55.0 and bt_avg_r >= 0.25
     oi_clear = (
         (cw >= t1 * 0.994 or cw <= 0.0)
         if direction == "BUY"
         else (pw <= t1 * 1.006 or pw <= 0.0)
     )
-    g6_pass = rr_val >= 1.5 and oi_clear
+    g6_pass = rr_val >= 2.10 and t1_pct >= min_t1_pct and daily_atr_pct >= min_atr_pct and oi_clear
+
+    if not rsi_sweet:
+        g2_detail = f"Score {score:.1f} · RSI {rsi14:.1f} exhausted"
+    elif score_spread < 4.2:
+        g2_detail = f"Score {score:.1f} · Weak edge ({score_spread:.1f})"
+    else:
+        g2_detail = f"Score {score:.2f} · RSI {rsi14:.1f}"
+
+    if not oi_clear:
+        g6_detail = f"Blocked by {'Call' if direction == 'BUY' else 'Put'} Wall ₹{int(cw if direction == 'BUY' else pw)}"
+    elif t1_pct < min_t1_pct:
+        g6_detail = f"Thin T1 {t1_pct:.2f}% (< {min_t1_pct:.1f}%)"
+    elif daily_atr_pct < min_atr_pct:
+        g6_detail = f"Low Daily ATR {daily_atr_pct:.2f}% (< {min_atr_pct:.2f}%)"
+    elif rr_val < 2.10:
+        g6_detail = f"Low R:R 1:{rr_val:.1f} (< 1:2.1)"
+    else:
+        g6_detail = f"T1 +{t1_pct:.2f}% · ATR {daily_atr_pct:.1f}% · 1:{rr_val:.1f}"
 
     gates = [
         {
@@ -1999,9 +2203,9 @@ def evaluate_quality_gates(setup, rs_label="NIFTY", vol_label="Volume ≥ 1.15x"
         },
         {
             "key": "momentum_score",
-            "label": "Quant Score ≥ 8.0",
+            "label": "Conviction ≥ 11.2",
             "passed": g2_pass,
-            "detail": f"Score {score:.2f}",
+            "detail": g2_detail,
         },
         {
             "key": "volume_surge",
@@ -2023,19 +2227,16 @@ def evaluate_quality_gates(setup, rs_label="NIFTY", vol_label="Volume ≥ 1.15x"
         },
         {
             "key": "rr_oi_room",
-            "label": "OI Wall & R:R Room",
+            "label": "High-Earning Room & R:R",
             "passed": g6_pass,
-            "detail": (
-                f"1:{rr_val:.1f} · Clear of {'CW' if direction == 'BUY' else 'PW'}"
-                if oi_clear
-                else f"Blocked by {'Call' if direction == 'BUY' else 'Put'} Wall ₹{int(cw if direction == 'BUY' else pw)}"
-            ),
+            "detail": g6_detail,
         },
     ]
     passed_count = sum(1 for g in gates if g["passed"])
     setup["qualityGates"] = gates
     setup["gatesPassed"] = passed_count
-    return gates, passed_count, (g2_pass and g6_pass and passed_count >= 4)
+    core_passed = g1_pass and g2_pass and g3_pass and g5_pass and g6_pass
+    return gates, passed_count, (core_passed and passed_count >= 5)
 
 
 def select_qualified_shortlist(analyzed, locked_inputs):
@@ -2055,7 +2256,11 @@ def select_qualified_shortlist(analyzed, locked_inputs):
 
     ranked_primaries = sorted(
         [a["buySetup"] if a["primaryDirection"] == "BUY" else a["sellSetup"] for a in analyzed],
-        key=lambda s: (int(s.get("gatesPassed") or 0), float(s.get("score") or 0.0)),
+        key=lambda s: (
+            int(s.get("gatesPassed") or 0),
+            float(s.get("score") or 0.0),
+            float((s.get("backtest") or {}).get("avgReturnR") or 0.0),
+        ),
         reverse=True,
     )
 
@@ -2065,7 +2270,14 @@ def select_qualified_shortlist(analyzed, locked_inputs):
         gates = cand.get("qualityGates") or []
         g_map = {g["key"]: g["passed"] for g in gates}
         passed_cnt = int(cand.get("gatesPassed") or 0)
-        if passed_cnt >= 4 and g_map.get("momentum_score") and g_map.get("rr_oi_room"):
+        if (
+            passed_cnt >= 5
+            and g_map.get("mtf_aligned")
+            and g_map.get("momentum_score")
+            and g_map.get("volume_surge")
+            and g_map.get("backtest_edge")
+            and g_map.get("rr_oi_room")
+        ):
             shortlist_candidates.append(cand)
             shortlisted_syms.add(cand["symbol"])
 
@@ -2087,7 +2299,7 @@ def select_qualified_shortlist(analyzed, locked_inputs):
             "score": cand["score"],
             "gatesPassed": int(cand.get("gatesPassed") or 0),
             "stage": "QUANT_GATE",
-            "reason": " · ".join(failed[:3]) if failed else "Did not pass Stage-1 quality thresholds",
+            "reason": " · ".join(failed[:3]) if failed else "Did not pass strict Stage-1 high-earning thresholds",
         })
 
     return shortlist_candidates, quant_rejections
@@ -2217,7 +2429,10 @@ def handle_fetch_and_analyze(payload):
     candles_by_symbol = {}
     for a in analyzed:
         candles_by_symbol[a["symbol"]] = a["candles"]
-        verified_trades.extend(a["verifiedTrades"])
+        for vt in a["verifiedTrades"]:
+            vt_copy = dict(vt)
+            vt_copy["category"] = "INTRADAY"
+            verified_trades.append(vt_copy)
 
     verified_trades.sort(key=lambda t: t.get("resolvedTs", 0), reverse=True)
     for t in verified_trades:
@@ -2226,9 +2441,11 @@ def handle_fetch_and_analyze(payload):
     open_resolutions = evaluate_open_signals_against_candles(open_signals, candles_by_symbol)
     alert_evals = evaluate_alerts_list(alerts, quotes_map)
 
+    equity_open = is_indian_equity_market_open()
     return {
         "ok": True,
-        "generatedAt": datetime.now(tz=IST).isoformat(),
+        "marketOpen": equity_open,
+        "generatedAt": datetime.now(tz=IST).isoformat() if equity_open else last_nse_session_close_dt().isoformat(),
         "dataSource": data_source,
         "vixRegime": vix_regime,
         "sectorRotation": sector_rotation,
@@ -2340,6 +2557,13 @@ def handle_test_broker(payload):
 
 
 def fetch_yahoo_quick_quote(ticker):
+    session_key = _closed_session_key(ticker)
+    cache_key = f"quick:{ticker}"
+    if session_key:
+        cached = _read_closed_cache_entry(session_key, cache_key)
+        if cached:
+            return cached
+
     for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
         url = (
             f"https://{host}/v8/finance/chart/"
@@ -2360,7 +2584,7 @@ def fetch_yahoo_quick_quote(ticker):
             prev = float(meta.get("previousClose") or meta.get("chartPreviousClose") or ltp)
             high = float(meta.get("regularMarketDayHigh") or (max(closes) if closes else ltp))
             low = float(meta.get("regularMarketDayLow") or (min(closes) if closes else ltp))
-            return {
+            payload = {
                 "ltp": round(ltp, 2),
                 "prevClose": round(prev, 2),
                 "high": round(high, 2),
@@ -2368,12 +2592,24 @@ def fetch_yahoo_quick_quote(ticker):
                 "volume": int(meta.get("regularMarketVolume") or (vols[-1] if vols else 0)),
                 "sparkline": [round(c, 2) for c in closes[-20:]] if closes else [],
             }
+            if session_key:
+                settled = _read_closed_cache_entry(session_key, f"settled:{ticker}")
+                if settled:
+                    payload["ltp"] = settled["ltp"]
+                    payload["prevClose"] = settled["prevClose"]
+                    payload["high"] = max(payload["high"], settled.get("dayHigh", payload["ltp"]))
+                    payload["low"] = min(payload["low"], settled.get("dayLow", payload["ltp"]))
+                    if payload["sparkline"]:
+                        payload["sparkline"][-1] = settled["ltp"]
+                _write_closed_cache_entry(session_key, cache_key, payload, settled_ticker=ticker)
+            return payload
         except Exception:
             continue
     return None
 
 
 def handle_live_tickers(payload):
+    equity_open = is_indian_equity_market_open()
     brokers = payload.get("brokers") or {}
     data_source = None
     live_indices = {}
@@ -2475,9 +2711,11 @@ def handle_live_tickers(payload):
             data_source = "NSE Public Feed"
 
     ordered_indices = [live_indices[idx["symbol"]] for idx in INDICES if idx["symbol"] in live_indices]
+    settled_ts = last_nse_session_close_dt().isoformat() if not equity_open else datetime.now(tz=IST).isoformat()
     return {
         "ok": True,
-        "generatedAt": datetime.now(tz=IST).isoformat(),
+        "marketOpen": equity_open,
+        "generatedAt": settled_ts,
         "dataSource": data_source or "NSE Public Feed",
         "indices": ordered_indices,
         "quoteTicks": quote_ticks,
@@ -2611,15 +2849,35 @@ def handle_fetch_msc(payload):
                 setup["score"] = round(setup["score"] + 1.1, 2)
             evaluate_quality_gates(setup, rs_label="MSC Median")
 
-    # Stage-1 Gatekeeper: forward only qualified MSC setups (no 10+10 bulk quota, no fixed min/max cap)
+    # Stage-1 Gatekeeper: forward only qualified Commodities setups (no 10+10 bulk quota, no fixed min/max cap)
     shortlist_candidates, quant_rejections = select_qualified_shortlist(
         analyzed, payload.get("lockedSignals") or []
     )
     quotes = [a["quote"] for a in analyzed]
 
+    open_signals = payload.get("openSignals") or []
+    verified_trades = []
+    candles_by_symbol = {}
+    for a in analyzed:
+        candles_by_symbol[a["symbol"]] = a["candles"]
+        for vt in a.get("verifiedTrades") or []:
+            vt_copy = dict(vt)
+            vt_copy["category"] = "COMMODITIES"
+            verified_trades.append(vt_copy)
+
+    verified_trades.sort(key=lambda t: t.get("resolvedTs", 0), reverse=True)
+    for t in verified_trades:
+        t.pop("resolvedTs", None)
+
+    open_resolutions = evaluate_open_signals_against_candles(open_signals, candles_by_symbol)
+
+    equity_open = is_indian_equity_market_open()
+    mcx_open = is_mcx_commodity_market_open()
     return {
         "ok": True,
-        "generatedAt": datetime.now(tz=IST).isoformat(),
+        "marketOpen": equity_open,
+        "mcxOpen": mcx_open,
+        "generatedAt": datetime.now(tz=IST).isoformat() if (equity_open or mcx_open) else last_nse_session_close_dt().isoformat(),
         "dataSource": data_source,
         "vixRegime": vix_regime,
         "benchmarks": benchmarks,
@@ -2628,10 +2886,15 @@ def handle_fetch_msc(payload):
         "shortlistCandidates": shortlist_candidates,
         "quantRejections": quant_rejections,
         "totalScanned": len(analyzed),
+        "verifiedHistory": verified_trades[:120],
+        "openResolutions": open_resolutions,
     }
 
 
 def handle_msc_live_ticks(payload):
+    equity_open = is_indian_equity_market_open()
+    mcx_open = is_mcx_commodity_market_open()
+
     def _fetch_bm(b_item):
         q = fetch_yahoo_quick_quote(b_item["yahooTicker"])
         return b_item, q
@@ -2655,13 +2918,19 @@ def handle_msc_live_ticks(payload):
             "volume": q["volume"],
         }
 
+    bm_raw = []
+    stk_res = []
+    usdinr = 92.45
     with ThreadPoolExecutor(max_workers=20) as pool:
-        fx_fut = pool.submit(fetch_usdinr_rate)
-        bm_fut = pool.map(_fetch_bm, MSC_BENCHMARKS)
-        stk_fut = pool.map(_fetch_stk, MSC_WATCHLIST)
-        usdinr = fx_fut.result()
-        bm_raw = list(bm_fut)
-        stk_res = list(stk_fut)
+        fx_fut = pool.submit(fetch_usdinr_rate) if mcx_open else None
+        bm_fut = pool.map(_fetch_bm, MSC_BENCHMARKS) if mcx_open else []
+        stk_fut = pool.map(_fetch_stk, MSC_WATCHLIST) if equity_open else []
+        if fx_fut:
+            usdinr = fx_fut.result()
+        if mcx_open:
+            bm_raw = list(bm_fut)
+        if equity_open:
+            stk_res = list(stk_fut)
 
     benchmarks = []
     for b_item, q in bm_raw:
@@ -2687,11 +2956,19 @@ def handle_msc_live_ticks(payload):
         })
 
     quote_ticks = [r for r in stk_res if r]
+    if equity_open and mcx_open:
+        src = "NSE & MCX Live Feed" if (benchmarks or quote_ticks) else "Cached Market Baseline"
+    elif mcx_open:
+        src = "MCX Parity Live · NSE Stocks Closed (15:40 IST)"
+    else:
+        src = "Market Closed · Settled Snapshot"
 
     return {
         "ok": True,
-        "generatedAt": datetime.now(tz=IST).isoformat(),
-        "dataSource": "NSE & MCX Live Feed" if (benchmarks or quote_ticks) else "Cached Market Baseline",
+        "marketOpen": equity_open,
+        "mcxOpen": mcx_open,
+        "generatedAt": datetime.now(tz=IST).isoformat() if (equity_open or mcx_open) else last_nse_session_close_dt().isoformat(),
+        "dataSource": src,
         "benchmarks": benchmarks,
         "quoteTicks": quote_ticks,
     }
@@ -2778,7 +3055,7 @@ def handle_fetch_indices(payload):
         rs = round(a["quote"]["changePct"] - nifty_chg, 2)
         status = "LEADING" if rs > 0.15 else "LAGGING" if rs < -0.15 else "INLINE"
         has_vol = float(a["quote"].get("volume") or 0.0) > 0
-        vol_lbl = "Volume ≥ 1.15x" if has_vol else "Range Exp ≥ 1.15x"
+        vol_lbl = "Volume ≥ 1.45x" if has_vol else "Range Exp ≥ 1.35x"
         vol_u = "20-bar avg" if has_vol else "20-bar range"
         for key in ("buySetup", "sellSetup"):
             setup = a[key]
@@ -2800,9 +3077,27 @@ def handle_fetch_indices(payload):
     )
     quotes = [a["quote"] for a in analyzed]
 
+    open_signals = payload.get("openSignals") or []
+    verified_trades = []
+    candles_by_symbol = {}
+    for a in analyzed:
+        candles_by_symbol[a["symbol"]] = a["candles"]
+        for vt in a.get("verifiedTrades") or []:
+            vt_copy = dict(vt)
+            vt_copy["category"] = "INDICES"
+            verified_trades.append(vt_copy)
+
+    verified_trades.sort(key=lambda t: t.get("resolvedTs", 0), reverse=True)
+    for t in verified_trades:
+        t.pop("resolvedTs", None)
+
+    open_resolutions = evaluate_open_signals_against_candles(open_signals, candles_by_symbol)
+
+    equity_open = is_indian_equity_market_open()
     return {
         "ok": True,
-        "generatedAt": datetime.now(tz=IST).isoformat(),
+        "marketOpen": equity_open,
+        "generatedAt": datetime.now(tz=IST).isoformat() if equity_open else last_nse_session_close_dt().isoformat(),
         "dataSource": data_source,
         "vixRegime": vix_regime,
         "benchmarks": benchmarks,
@@ -2811,10 +3106,13 @@ def handle_fetch_indices(payload):
         "shortlistCandidates": shortlist_candidates,
         "quantRejections": quant_rejections,
         "totalScanned": len(analyzed),
+        "verifiedHistory": verified_trades[:120],
+        "openResolutions": open_resolutions,
     }
 
 
 def handle_indices_live_ticks(payload):
+    equity_open = is_indian_equity_market_open()
     brokers = payload.get("brokers") or {}
     up_bundle = fetch_upstox_live_bundle(brokers.get("upstox"), include_indices=True)
     up_indices = (up_bundle or {}).get("indices") or {}
@@ -2902,7 +3200,8 @@ def handle_indices_live_ticks(payload):
 
     return {
         "ok": True,
-        "generatedAt": datetime.now(tz=IST).isoformat(),
+        "marketOpen": equity_open,
+        "generatedAt": datetime.now(tz=IST).isoformat() if equity_open else last_nse_session_close_dt().isoformat(),
         "dataSource": data_source,
         "benchmarks": benchmarks,
         "quoteTicks": quote_ticks,
