@@ -33,10 +33,21 @@ type SegmentFilter = 'ALL' | MscSegment;
 type DirectionFilter = 'ALL' | 'BUY' | 'SELL';
 
 const SEGMENT_LABELS: Record<MscSegment, string> = {
-  MCX: 'MCX & Commodity',
-  MSCI: 'MSCI India',
-  MID_SMALL: 'Mid & Small Cap',
+  PRECIOUS: 'Precious Metals',
+  ENERGY: 'Energy',
+  BASE_METALS: 'Base Metals',
+  COMEX: 'COMEX Global (USD)',
 };
+
+function fmtPrice(val: number, unit?: string, maxFrac = 2): string {
+  const prefix = unit === '$' ? '$' : '₹';
+  const locale = unit === '$' ? 'en-US' : 'en-IN';
+  const minFrac = maxFrac >= 2 ? 2 : 0;
+  return `${prefix}${val.toLocaleString(locale, {
+    minimumFractionDigits: minFrac,
+    maximumFractionDigits: maxFrac,
+  })}`;
+}
 
 export const MscPanel: React.FC<MscPanelProps> = ({
   onCreateAlert,
@@ -126,6 +137,8 @@ export const MscPanel: React.FC<MscPanelProps> = ({
             high: number;
             low: number;
             volume: number;
+            unit?: string;
+            currency?: string;
           }>;
           signals?: MscDashboardPayload['signals'];
           rejectedSetups?: MscDashboardPayload['rejectedSetups'];
@@ -148,6 +161,8 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                   high: t.high,
                   low: t.low,
                   volume: t.volume > 0 ? t.volume : q.volume,
+                  unit: t.unit ?? q.unit,
+                  currency: t.currency ?? q.currency,
                 }
               : q;
           });
@@ -224,9 +239,10 @@ export const MscPanel: React.FC<MscPanelProps> = ({
   const segmentCounts = useMemo(() => {
     return {
       ALL: mscSignals.length,
-      MCX: mscSignals.filter((s) => s.mscSegment === 'MCX').length,
-      MSCI: mscSignals.filter((s) => s.mscSegment === 'MSCI').length,
-      MID_SMALL: mscSignals.filter((s) => s.mscSegment === 'MID_SMALL').length,
+      PRECIOUS: mscSignals.filter((s) => s.mscSegment === 'PRECIOUS').length,
+      ENERGY: mscSignals.filter((s) => s.mscSegment === 'ENERGY').length,
+      BASE_METALS: mscSignals.filter((s) => s.mscSegment === 'BASE_METALS').length,
+      COMEX: mscSignals.filter((s) => s.mscSegment === 'COMEX').length,
     };
   }, [mscSignals]);
 
@@ -449,11 +465,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
 
                 <div>
                   <div className="text-xl font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
-                    {prefix}
-                    {bm.ltp.toLocaleString('en-IN', {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })}
+                    {fmtPrice(bm.ltp, prefix)}
                   </div>
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] font-mono font-semibold tabular-nums">
                     <span
@@ -506,16 +518,10 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                   </div>
                   <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                     <span>
-                      L {prefix}
-                      {bm.low.toLocaleString('en-IN', {
-                        maximumFractionDigits: bm.low >= 1000 ? 0 : 1,
-                      })}
+                      L {fmtPrice(bm.low, prefix, bm.low >= 1000 ? 0 : 1)}
                     </span>
                     <span>
-                      H {prefix}
-                      {bm.high.toLocaleString('en-IN', {
-                        maximumFractionDigits: bm.high >= 1000 ? 0 : 1,
-                      })}
+                      H {fmtPrice(bm.high, prefix, bm.high >= 1000 ? 0 : 1)}
                     </span>
                   </div>
                 </div>
@@ -571,7 +577,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                   type="text"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Search MCX, VEDL, TRENT..."
+                  placeholder="Search Gold, Crude, Copper..."
                   aria-label="Filter commodities"
                   className="pl-8 pr-3 py-1.5 w-48 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
                 />
@@ -623,10 +629,11 @@ export const MscPanel: React.FC<MscPanelProps> = ({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg self-start">
                 {([
-                  { key: 'ALL', label: `All Commodities (${segmentCounts.ALL})` },
-                  { key: 'MCX', label: `MCX & Commodities (${segmentCounts.MCX})` },
-                  { key: 'MSCI', label: `MSCI India (${segmentCounts.MSCI})` },
-                  { key: 'MID_SMALL', label: `Mid & Small Cap (${segmentCounts.MID_SMALL})` },
+                  { key: 'ALL', label: `All (${segmentCounts.ALL})` },
+                  { key: 'PRECIOUS', label: `Precious (${segmentCounts.PRECIOUS})` },
+                  { key: 'ENERGY', label: `Energy (${segmentCounts.ENERGY})` },
+                  { key: 'BASE_METALS', label: `Base Metals (${segmentCounts.BASE_METALS})` },
+                  { key: 'COMEX', label: `COMEX USD (${segmentCounts.COMEX})` },
                 ] as const).map((seg) => (
                   <button
                     key={seg.key}
@@ -677,7 +684,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                   0 Qualified Commodities Setups Today
                 </h3>
                 <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                  No MCX commodity-linked equities, MSCI India leaders, or Mid &amp; Small Cap counters passed all quantitative quality gates and AI risk committee verification. Skipping low-conviction choppy setups protects capital.
+                  No setups across Gold, Silver, Crude Oil, Natural Gas, Copper, Zinc, Aluminium, Nickel, Lead, Comex Gold USD, or Comex Silver passed all quantitative quality gates and AI risk committee verification. Skipping low-conviction choppy setups protects capital.
                 </p>
               </div>
               <button
@@ -779,7 +786,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
 
                           <div className="text-right shrink-0">
                             <div className="text-sm font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
-                              ₹{sig.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                              {fmtPrice(sig.ltp, sig.unit ?? q?.unit)}
                             </div>
                             <div
                               className={`text-[11px] font-mono tabular-nums ${
@@ -801,7 +808,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                               Entry
                             </span>
                             <span className="font-semibold text-slate-900 dark:text-slate-100">
-                              ₹{sig.entryPrice.toFixed(2)}
+                              {fmtPrice(sig.entryPrice, sig.unit ?? q?.unit)}
                             </span>
                           </div>
                           <div>
@@ -809,7 +816,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                               Target 1
                             </span>
                             <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                              ₹{sig.targetPrice1.toFixed(2)}
+                              {fmtPrice(sig.targetPrice1, sig.unit ?? q?.unit)}
                               <span className="ml-1 text-[10px] opacity-80">
                                 (+{(sig.target1Pct ?? (Math.abs(sig.targetPrice1 - sig.entryPrice) / Math.max(sig.entryPrice, 0.01)) * 100).toFixed(1)}%)
                               </span>
@@ -820,7 +827,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                               Stop Loss
                             </span>
                             <span className="font-semibold text-red-600 dark:text-red-400">
-                              ₹{sig.stopLoss.toFixed(2)}
+                              {fmtPrice(sig.stopLoss, sig.unit ?? q?.unit)}
                               <span className="ml-1 text-[10px] opacity-80">
                                 (-{(sig.stopLossPct ?? (Math.abs(sig.entryPrice - sig.stopLoss) / Math.max(sig.entryPrice, 0.01)) * 100).toFixed(1)}%)
                               </span>
@@ -892,8 +899,8 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                       </div>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 font-mono tabular-nums">
                         {activeSignal.mscSegment ? SEGMENT_LABELS[activeSignal.mscSegment] : 'Commodities'} ·{' '}
-                        {activeSignal.sector} · RSI(14) {activeSignal.rsi14} · VWAP ₹
-                        {activeSignal.vwap.toFixed(2)} · Vol {activeSignal.volSurge}x · Gates{' '}
+                        {activeSignal.sector} · RSI(14) {activeSignal.rsi14} · VWAP{' '}
+                        {fmtPrice(activeSignal.vwap, activeSignal.unit ?? quoteMap.get(activeSignal.symbol)?.unit)} · Vol {activeSignal.volSurge}x · Gates{' '}
                         {activeSignal.gatesPassed ??
                           (activeSignal.qualityGates?.filter((g) => g.passed).length ?? 0)}
                         /6
@@ -917,13 +924,13 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                     <div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400">Live Price</div>
                       <div className="text-base font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
-                        ₹{activeSignal.ltp.toFixed(2)}
+                        {fmtPrice(activeSignal.ltp, activeSignal.unit ?? quoteMap.get(activeSignal.symbol)?.unit)}
                       </div>
                     </div>
                     <div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400">Entry Level</div>
                       <div className="text-base font-mono font-bold tabular-nums text-blue-700 dark:text-blue-400">
-                        ₹{activeSignal.entryPrice.toFixed(2)}
+                        {fmtPrice(activeSignal.entryPrice, activeSignal.unit ?? quoteMap.get(activeSignal.symbol)?.unit)}
                       </div>
                     </div>
                     <div>
@@ -931,7 +938,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                         Target 1 (+{(activeSignal.target1Pct ?? (Math.abs(activeSignal.targetPrice1 - activeSignal.entryPrice) / Math.max(activeSignal.entryPrice, 0.01)) * 100).toFixed(2)}%)
                       </div>
                       <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
-                        ₹{activeSignal.targetPrice1.toFixed(2)}
+                        {fmtPrice(activeSignal.targetPrice1, activeSignal.unit ?? quoteMap.get(activeSignal.symbol)?.unit)}
                       </div>
                     </div>
                     <div>
@@ -939,7 +946,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                         Target 2 (+{(activeSignal.target2Pct ?? (Math.abs(activeSignal.targetPrice2 - activeSignal.entryPrice) / Math.max(activeSignal.entryPrice, 0.01)) * 100).toFixed(2)}%)
                       </div>
                       <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
-                        ₹{activeSignal.targetPrice2.toFixed(2)}
+                        {fmtPrice(activeSignal.targetPrice2, activeSignal.unit ?? quoteMap.get(activeSignal.symbol)?.unit)}
                       </div>
                     </div>
                     <div>
@@ -947,7 +954,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                         Stop Loss (-{(activeSignal.stopLossPct ?? (Math.abs(activeSignal.entryPrice - activeSignal.stopLoss) / Math.max(activeSignal.entryPrice, 0.01)) * 100).toFixed(2)}%)
                       </div>
                       <div className="text-base font-mono font-bold tabular-nums text-red-600 dark:text-red-400">
-                        ₹{activeSignal.stopLoss.toFixed(2)}
+                        {fmtPrice(activeSignal.stopLoss, activeSignal.unit ?? quoteMap.get(activeSignal.symbol)?.unit)}
                       </div>
                     </div>
                   </div>
@@ -1046,11 +1053,14 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                       {activeSignal.optionStructure ? (
                         <>
                           <div className="text-xs font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                            PCR {activeSignal.optionStructure.pcr.toFixed(2)} · Max Pain ₹
+                            PCR {activeSignal.optionStructure.pcr.toFixed(2)} · Max Pain{' '}
+                            {(activeSignal.unit ?? quoteMap.get(activeSignal.symbol)?.unit) === '$' ? '$' : '₹'}
                             {activeSignal.optionStructure.maxPain}
                           </div>
                           <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                            CW ₹{activeSignal.optionStructure.callWall} · PW ₹
+                            CW {(activeSignal.unit ?? quoteMap.get(activeSignal.symbol)?.unit) === '$' ? '$' : '₹'}
+                            {activeSignal.optionStructure.callWall} · PW{' '}
+                            {(activeSignal.unit ?? quoteMap.get(activeSignal.symbol)?.unit) === '$' ? '$' : '₹'}
                             {activeSignal.optionStructure.putWall}
                           </div>
                         </>
@@ -1106,7 +1116,10 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                         </li>
                       ))}
                       <li className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                        · Pivot R1 ₹{activeSignal.pivotR1} · S1 ₹{activeSignal.pivotS1}
+                        · Pivot R1 {(activeSignal.unit ?? quoteMap.get(activeSignal.symbol)?.unit) === '$' ? '$' : '₹'}
+                        {activeSignal.pivotR1} · S1{' '}
+                        {(activeSignal.unit ?? quoteMap.get(activeSignal.symbol)?.unit) === '$' ? '$' : '₹'}
+                        {activeSignal.pivotS1}
                       </li>
                     </ul>
                   </div>
@@ -1153,7 +1166,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
                       <tr className="border-b border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-800/40">
-                        <th className="py-2.5 px-4 font-medium">Stock</th>
+                        <th className="py-2.5 px-4 font-medium">Commodity</th>
                         <th className="py-2.5 px-3 font-medium">Bias</th>
                         <th className="py-2.5 px-3 font-medium text-right">LTP</th>
                         <th className="py-2.5 px-3 font-medium text-right">Score</th>
@@ -1163,7 +1176,9 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {data.rejectedSetups!.map((item) => (
+                      {data.rejectedSetups!.map((item) => {
+                        const itemUnit = quoteMap.get(item.symbol)?.unit;
+                        return (
                         <tr
                           key={`${item.symbol}-${item.stage}`}
                           className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30"
@@ -1188,7 +1203,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                             </span>
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                            ₹{item.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                            {fmtPrice(item.ltp, itemUnit)}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
                             {item.score.toFixed(1)}
@@ -1211,7 +1226,8 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                             {item.reason}
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1227,7 +1243,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                   Scanned Commodities Live Watchlist ({filteredQuotes.length})
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Real-time NSE prices across MCX, MSCI India &amp; Mid-Small Cap tickers · Trade calls are displayed above only when qualified
+                  Live quotes across Gold, Silver, Crude Oil, Natural Gas, Copper, Zinc, Aluminium, Nickel, Lead, Comex Gold USD &amp; Comex Silver · Trade calls appear above only when qualified
                 </p>
               </div>
               <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -1274,7 +1290,7 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                           </div>
                         </td>
                         <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                          ₹{q.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                          {fmtPrice(q.ltp, q.unit)}
                         </td>
                         <td
                           className={`py-3 px-3 text-right font-mono font-semibold tabular-nums ${
@@ -1287,10 +1303,10 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                           {q.changePct.toFixed(2)}%
                         </td>
                         <td className="py-3 px-3 text-right font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                          ₹{q.low.toFixed(2)} / ₹{q.high.toFixed(2)}
+                          {fmtPrice(q.low, q.unit)} / {fmtPrice(q.high, q.unit)}
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                          ₹{q.vwap.toFixed(2)}
+                          {fmtPrice(q.vwap, q.unit)}
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
                           {q.rsi14.toFixed(1)}

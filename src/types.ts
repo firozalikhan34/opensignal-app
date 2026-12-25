@@ -296,7 +296,7 @@ export interface SignalTrackRecord {
   };
 }
 
-export type MscSegment = 'MCX' | 'MSCI' | 'MID_SMALL';
+export type MscSegment = 'PRECIOUS' | 'ENERGY' | 'BASE_METALS' | 'COMEX';
 
 export interface MscBenchmark extends IndexQuote {
   unit?: string;
@@ -304,10 +304,14 @@ export interface MscBenchmark extends IndexQuote {
 
 export interface MscQuote extends MarketQuote {
   mscSegment?: MscSegment;
+  unit?: string;
+  currency?: string;
 }
 
 export interface MscSignal extends IntradaySignal {
   mscSegment?: MscSegment;
+  unit?: string;
+  currency?: string;
 }
 
 export interface CommitteeSummary {

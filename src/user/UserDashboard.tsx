@@ -416,7 +416,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   : ''
               }`}
             >
-              Intraday
+              Stocks
             </button>
             <button
               type="button"
@@ -427,7 +427,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   : ''
               }`}
             >
-              Indices
+              F&amp;O
             </button>
             <button
               type="button"
@@ -1973,7 +1973,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
           }`}
         >
           <TrendingUp className="w-4 h-4" />
-          <span>Intraday</span>
+          <span>Stocks</span>
         </button>
         <button
           type="button"
@@ -1985,7 +1985,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
           }`}
         >
           <BarChart3 className="w-4 h-4" />
-          <span>Indices</span>
+          <span>F&amp;O</span>
         </button>
         <button
           type="button"

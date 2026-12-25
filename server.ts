@@ -1208,8 +1208,8 @@ async function runMscCommitteePipeline(forceMarket = false, manualTrigger = fals
       const shortlist = msc.shortlistCandidates || msc.signals || [];
       const lockedSet = new Set(getLockedSignalsForScope('msc_aplus').map((x) => x.symbol));
       const { review, error, isRateLimited } = await generateDeskCommitteeReview(
-        'MSC Desk',
-        'MCX Commodity-linked equities, MSCI India leaders & Mid-Small Cap movers',
+        'Commodities Desk',
+        'Gold, Silver, Crude Oil, Natural Gas, Copper, Zinc, Aluminium, Nickel, Lead, Comex Gold USD & Comex Silver',
         mapCandidatesForCommittee(shortlist, lockedSet),
         (msc.benchmarks || []).map((b) => ({ label: b.label, ltp: b.ltp, changePct: b.changePct })),
         cachedNews,
@@ -2490,7 +2490,7 @@ async function startServer() {
             tickRes.benchmarks
           );
         }
-        if (session.isOpen) {
+        if (session.mcxOpen) {
           const tickMap = new Map((tickRes.quoteTicks || []).map((t) => [t.symbol, t]));
           for (const q of cachedMsc.quotes) {
             const t = tickMap.get(q.symbol);

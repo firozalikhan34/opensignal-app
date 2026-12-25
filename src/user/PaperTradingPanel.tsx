@@ -658,7 +658,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
             Paper Trading Simulator
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Test Intraday, Index &amp; Commodity setups with virtual INR · Tracks exact invested amount, live value &amp; permanently saves trade history
+            Test Stocks, F&amp;O &amp; Commodity setups with virtual INR · Tracks exact invested amount, live value &amp; permanently saves trade history
           </p>
         </div>
 
@@ -838,7 +838,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                   }`}
                 >
-                  Intraday ({stockSetups.length})
+                  Stocks ({stockSetups.length})
                 </button>
                 <button
                   type="button"
@@ -849,7 +849,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                   }`}
                 >
-                  Indices ({indexSetups.length})
+                  F&amp;O ({indexSetups.length})
                 </button>
                 <button
                   type="button"
@@ -1014,7 +1014,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
         <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-5">
           {!activeSetup ? (
             <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
-              Select any Intraday Stock, Index, or Commodity setup from the list to test it.
+              Select any Stock, F&amp;O, or Commodity setup from the list to test it.
             </div>
           ) : (
             <form onSubmit={handlePlaceOrder} className="space-y-4">
@@ -1023,10 +1023,10 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                 <div className="min-w-0">
                   <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
                     {activeSetup.segment === 'INDEX'
-                      ? 'Index Paper Order'
+                      ? 'F&O Paper Order'
                       : activeSetup.segment === 'COMMODITY'
                       ? 'Commodity Paper Order'
-                      : 'Intraday Stock Paper Order'}
+                      : 'Stock Paper Order'}
                   </div>
                   <h2 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100 truncate">
                     {activeSetup.symbol}

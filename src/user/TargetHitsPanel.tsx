@@ -33,18 +33,18 @@ const SEGMENT_TABS: Array<{
 }> = [
   {
     key: 'INTRADAY',
-    label: 'Intraday',
-    subtitle: 'NSE Intraday Equity qualified setups & 5-day 15m verified history',
+    label: 'Stocks',
+    subtitle: 'NSE Stock qualified setups & 5-day 15m verified history',
   },
   {
     key: 'INDICES',
-    label: 'Indices',
-    subtitle: 'NIFTY 50, SENSEX, BANK NIFTY & Sectoral Index qualified setups',
+    label: 'F&O',
+    subtitle: 'NIFTY 50, SENSEX, BANK NIFTY & Sectoral F&O qualified setups',
   },
   {
     key: 'COMMODITIES',
     label: 'Commodities',
-    subtitle: 'MCX Commodity-linked, MSCI India & Mid-Small Cap qualified setups',
+    subtitle: 'Gold, Silver, Crude Oil, Natural Gas, Copper, Zinc, Aluminium, Nickel, Lead & COMEX qualified setups',
   },
 ];
 
