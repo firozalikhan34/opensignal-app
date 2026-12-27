@@ -10,7 +10,6 @@ import {
   Filter,
   Minus,
   RefreshCw,
-  Search,
   ShieldAlert,
   ShieldCheck,
   TrendingDown,
@@ -18,9 +17,11 @@ import {
   Wallet,
   XCircle,
 } from 'lucide-react';
+import { FnoCalculator } from '../components/FnoCalculator';
+import { InstrumentSearchBar } from '../components/InstrumentSearchBar';
 import { PriceChart } from '../components/PriceChart';
-import { RiskCalculator } from '../components/RiskCalculator';
 import { apiRequest } from '../lib/api';
+import { getFnoMeta } from '../lib/fnoMeta';
 import { getIndianMarketSessionStatus } from '../lib/marketHours';
 import { useTheme } from '../lib/theme';
 import type {
@@ -42,15 +43,17 @@ type DirectionFilter = 'ALL' | 'BUY' | 'SELL';
 
 const SEGMENT_LABELS: Record<IndexSegment, string> = {
   CORE: 'Core Benchmark',
-  FNO_BROAD: 'F&O & Broad',
+  FNO_BROAD: 'F&O Index',
   SECTORAL: 'Sectoral Index',
+  FNO_STOCKS: 'F&O Stock',
 };
 
-function fmtPts(val: number): string {
-  return val.toLocaleString('en-IN', {
+function fmtPts(val: number, seg?: IndexSegment): string {
+  const formatted = val.toLocaleString('en-IN', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
+  return seg === 'FNO_STOCKS' ? `₹${formatted}` : formatted;
 }
 
 export const IndicesPanel: React.FC<IndicesPanelProps> = ({
@@ -291,6 +294,7 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
       CORE: mergedSignals.filter((s) => s.indexSegment === 'CORE').length,
       FNO_BROAD: mergedSignals.filter((s) => s.indexSegment === 'FNO_BROAD').length,
       SECTORAL: mergedSignals.filter((s) => s.indexSegment === 'SECTORAL').length,
+      FNO_STOCKS: mergedSignals.filter((s) => s.indexSegment === 'FNO_STOCKS').length,
     };
   }, [mergedSignals]);
 
@@ -606,7 +610,7 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div>
               <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
-                Qualified Index Setups · Quality Over Quantity ·{' '}
+                Qualified F&amp;O Setups (Indices &amp; Stocks) ·{' '}
                 {mergedSignals.length === 0 ? (
                   <span className="font-mono text-base text-amber-700 dark:text-amber-400">
                     0 Qualified · Stand Aside
@@ -640,17 +644,17 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Search NIFTY, SENSEX, BANK..."
-                  aria-label="Filter Indian indices"
-                  className="pl-8 pr-3 py-1.5 w-52 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                />
-              </div>
+              <InstrumentSearchBar
+                scope="fno"
+                placeholder="Search RELIANCE, TCS, NIFTY..."
+                query={query}
+                onQueryChange={setQuery}
+                localQuotes={mergedQuotes}
+                signalBySymbol={signalBySymbol}
+                onCreateAlert={onCreateAlert}
+                onPaperTrade={onPaperTrade}
+                inputClassName="w-56 sm:w-64"
+              />
 
               <button
                 type="button"
@@ -697,9 +701,10 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg self-start">
                 {([
-                  { key: 'ALL', label: `All Indices (${segmentCounts.ALL})` },
+                  { key: 'ALL', label: `All F&O (${segmentCounts.ALL})` },
+                  { key: 'FNO_STOCKS', label: `F&O Stocks (${segmentCounts.FNO_STOCKS})` },
                   { key: 'CORE', label: `Nifty · Sensex · Bank (${segmentCounts.CORE})` },
-                  { key: 'FNO_BROAD', label: `F&O & Broad (${segmentCounts.FNO_BROAD})` },
+                  { key: 'FNO_BROAD', label: `F&O Indices (${segmentCounts.FNO_BROAD})` },
                   { key: 'SECTORAL', label: `Sectoral (${segmentCounts.SECTORAL})` },
                 ] as const).map((seg) => (
                   <button
@@ -741,28 +746,34 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
           )}
 
           {mergedSignals.length === 0 ? (
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div className="space-y-1.5 max-w-2xl">
-                <div className="flex items-center gap-2 text-amber-700 dark:text-amber-400 text-xs font-mono font-semibold uppercase tracking-wide">
-                  <ShieldAlert className="w-4 h-4 shrink-0" />
-                  <span>Capital Protection Mode · Stand Aside</span>
+            <div className="space-y-6">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1.5 max-w-2xl">
+                  <div className="flex items-center gap-2 text-amber-700 dark:text-amber-400 text-xs font-mono font-semibold uppercase tracking-wide">
+                    <ShieldAlert className="w-4 h-4 shrink-0" />
+                    <span>Capital Protection Mode · Stand Aside</span>
+                  </div>
+                  <h3 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100">
+                    0 Qualified F&amp;O Setups Today
+                  </h3>
+                  <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                    No F&amp;O indices (NIFTY 50, SENSEX, BANK NIFTY, FINNIFTY, sectoral) or F&amp;O stocks (RELIANCE, TCS, HDFCBANK, ICICIBANK, INFY, SBIN, etc.) passed all quantitative quality gates and AI risk committee verification. Skipping choppy setups protects capital.
+                  </p>
                 </div>
-                <h3 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100">
-                  0 Qualified Index Setups Today
-                </h3>
-                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                  No Indian indices (NIFTY 50, SENSEX, BANK NIFTY, FINNIFTY, or sectoral indices) passed all quantitative quality gates and AI risk committee verification. Skipping range-bound or choppy index sessions protects capital.
-                </p>
+                <button
+                  type="button"
+                  onClick={handleRefresh}
+                  disabled={refreshing}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 rounded-lg transition-colors cursor-pointer whitespace-nowrap self-start sm:self-center shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                  <span>{refreshing ? 'Rescanning...' : 'Rescan Index Gates'}</span>
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={handleRefresh}
-                disabled={refreshing}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 rounded-lg transition-colors cursor-pointer whitespace-nowrap self-start sm:self-center shrink-0"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-                <span>{refreshing ? 'Rescanning...' : 'Rescan Index Gates'}</span>
-              </button>
+
+              {mergedQuotes.length > 0 && (
+                <FnoCalculator quotes={mergedQuotes} vixRegime={data.vixRegime} />
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -853,7 +864,7 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
 
                           <div className="text-right shrink-0">
                             <div className="text-sm font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
-                              {fmtPts(sig.ltp)}
+                              {fmtPts(sig.ltp, sig.indexSegment)}
                             </div>
                             <div
                               className={`text-[11px] font-mono tabular-nums ${
@@ -875,7 +886,7 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                               Entry
                             </span>
                             <span className="font-semibold text-slate-900 dark:text-slate-100">
-                              {fmtPts(sig.entryPrice)}
+                              {fmtPts(sig.entryPrice, sig.indexSegment)}
                             </span>
                           </div>
                           <div>
@@ -883,7 +894,7 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                               Target 1
                             </span>
                             <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                              {fmtPts(sig.targetPrice1)}
+                              {fmtPts(sig.targetPrice1, sig.indexSegment)}
                               <span className="ml-1 text-[10px] opacity-80">
                                 (+{(sig.target1Pct ?? (Math.abs(sig.targetPrice1 - sig.entryPrice) / Math.max(sig.entryPrice, 0.01)) * 100).toFixed(1)}%)
                               </span>
@@ -894,7 +905,7 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                               Stop Loss
                             </span>
                             <span className="font-semibold text-red-600 dark:text-red-400">
-                              {fmtPts(sig.stopLoss)}
+                              {fmtPts(sig.stopLoss, sig.indexSegment)}
                               <span className="ml-1 text-[10px] opacity-80">
                                 (-{(sig.stopLossPct ?? (Math.abs(sig.entryPrice - sig.stopLoss) / Math.max(sig.entryPrice, 0.01)) * 100).toFixed(1)}%)
                               </span>
@@ -966,7 +977,7 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                       </div>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 font-mono tabular-nums">
                         {activeSignal.sector} · RSI(14) {activeSignal.rsi14} · VWAP{' '}
-                        {fmtPts(activeSignal.vwap)} · Gates{' '}
+                        {fmtPts(activeSignal.vwap, activeSignal.indexSegment)} · Gates{' '}
                         {activeSignal.gatesPassed ??
                           (activeSignal.qualityGates?.filter((g) => g.passed).length ?? 0)}
                         /6
@@ -1000,15 +1011,17 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
 
                   <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
                     <div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Live Level</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {activeSignal.indexSegment === 'FNO_STOCKS' ? 'Live Price' : 'Live Level'}
+                      </div>
                       <div className="text-base font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
-                        {fmtPts(activeSignal.ltp)}
+                        {fmtPts(activeSignal.ltp, activeSignal.indexSegment)}
                       </div>
                     </div>
                     <div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400">Entry Level</div>
                       <div className="text-base font-mono font-bold tabular-nums text-blue-700 dark:text-blue-400">
-                        {fmtPts(activeSignal.entryPrice)}
+                        {fmtPts(activeSignal.entryPrice, activeSignal.indexSegment)}
                       </div>
                     </div>
                     <div>
@@ -1016,7 +1029,7 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                         Target 1 (+{(activeSignal.target1Pct ?? (Math.abs(activeSignal.targetPrice1 - activeSignal.entryPrice) / Math.max(activeSignal.entryPrice, 0.01)) * 100).toFixed(2)}%)
                       </div>
                       <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
-                        {fmtPts(activeSignal.targetPrice1)}
+                        {fmtPts(activeSignal.targetPrice1, activeSignal.indexSegment)}
                       </div>
                     </div>
                     <div>
@@ -1024,7 +1037,7 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                         Target 2 (+{(activeSignal.target2Pct ?? (Math.abs(activeSignal.targetPrice2 - activeSignal.entryPrice) / Math.max(activeSignal.entryPrice, 0.01)) * 100).toFixed(2)}%)
                       </div>
                       <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
-                        {fmtPts(activeSignal.targetPrice2)}
+                        {fmtPts(activeSignal.targetPrice2, activeSignal.indexSegment)}
                       </div>
                     </div>
                     <div>
@@ -1032,7 +1045,7 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                         Stop Loss (-{(activeSignal.stopLossPct ?? (Math.abs(activeSignal.entryPrice - activeSignal.stopLoss) / Math.max(activeSignal.entryPrice, 0.01)) * 100).toFixed(2)}%)
                       </div>
                       <div className="text-base font-mono font-bold tabular-nums text-red-600 dark:text-red-400">
-                        {fmtPts(activeSignal.stopLoss)}
+                        {fmtPts(activeSignal.stopLoss, activeSignal.indexSegment)}
                       </div>
                     </div>
                   </div>
@@ -1193,13 +1206,14 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                         </li>
                       ))}
                       <li className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                        · Pivot R1 {fmtPts(activeSignal.pivotR1)} · S1 {fmtPts(activeSignal.pivotS1)}
+                        · Pivot R1 {fmtPts(activeSignal.pivotR1, activeSignal.indexSegment)} · S1{' '}
+                        {fmtPts(activeSignal.pivotS1, activeSignal.indexSegment)}
                       </li>
                     </ul>
                   </div>
 
                   <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
-                    <RiskCalculator signal={activeSignal} vixRegime={data.vixRegime} />
+                    <FnoCalculator signal={activeSignal} vixRegime={data.vixRegime} />
                   </div>
                 </div>
               )}
@@ -1240,9 +1254,9 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
                       <tr className="border-b border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-800/40">
-                        <th className="py-2.5 px-4 font-medium">Index</th>
+                        <th className="py-2.5 px-4 font-medium">Instrument</th>
                         <th className="py-2.5 px-3 font-medium">Bias</th>
-                        <th className="py-2.5 px-3 font-medium text-right">Spot Level</th>
+                        <th className="py-2.5 px-3 font-medium text-right">Price / Level</th>
                         <th className="py-2.5 px-3 font-medium text-right">Score</th>
                         <th className="py-2.5 px-3 font-medium text-right">Gates</th>
                         <th className="py-2.5 px-3 font-medium">Filtered By</th>
@@ -1275,7 +1289,7 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                             </span>
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                            {fmtPts(item.ltp)}
+                            {fmtPts(item.ltp, quoteMap.get(item.symbol)?.indexSegment)}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
                             {item.score.toFixed(1)}
@@ -1311,14 +1325,14 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
                 <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Scanned Indian Indices Live Watchlist ({filteredQuotes.length})
+                  Scanned F&amp;O Indices &amp; Stocks Watchlist ({filteredQuotes.length})
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Real-time spot levels across NIFTY 50, SENSEX, BANK NIFTY &amp; sectoral indices · Trade setups are issued above only when qualified
+                  Real-time prices across NIFTY 50, SENSEX, BANK NIFTY, sectoral indices &amp; flagship F&amp;O stocks (RELIANCE, TCS, HDFCBANK, ICICIBANK, INFY, SBIN, etc.)
                 </p>
               </div>
               <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                1s core SSE · 3s sector refresh
+                1s core SSE · 3s F&amp;O refresh
               </span>
             </div>
 
@@ -1326,8 +1340,8 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs font-semibold text-slate-600 dark:text-slate-400">
-                    <th className="py-3 px-4">Index &amp; Segment</th>
-                    <th className="py-3 px-3 text-right">Spot Level</th>
+                    <th className="py-3 px-4">Symbol &amp; Segment</th>
+                    <th className="py-3 px-3 text-right">Price / Level</th>
                     <th className="py-3 px-3 text-right">Day %</th>
                     <th className="py-3 px-3 text-right">Day Low / High</th>
                     <th className="py-3 px-3 text-right">VWAP</th>
@@ -1339,7 +1353,7 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
                   {filteredQuotes.map((q) => {
                     const up = q.changePct >= 0;
-                    const segName = q.indexSegment ? SEGMENT_LABELS[q.indexSegment] : 'Index';
+                    const segName = q.indexSegment ? SEGMENT_LABELS[q.indexSegment] : 'F&O';
                     const qualifiedSig = signalBySymbol.get(q.symbol);
                     const rejectedItem = rejectionBySymbol.get(q.symbol);
 
@@ -1357,11 +1371,11 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                             {q.symbol}
                           </div>
                           <div className="text-xs text-slate-500 dark:text-slate-400">
-                            {q.name} · {segName}
+                            {q.name} · {segName} · Lot {getFnoMeta(q.symbol, q.ltp).lotSize}
                           </div>
                         </td>
                         <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                          {fmtPts(q.ltp)}
+                          {fmtPts(q.ltp, q.indexSegment)}
                         </td>
                         <td
                           className={`py-3 px-3 text-right font-mono font-semibold tabular-nums ${
@@ -1374,10 +1388,10 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                           {q.changePct.toFixed(2)}%
                         </td>
                         <td className="py-3 px-3 text-right font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                          {fmtPts(q.low)} / {fmtPts(q.high)}
+                          {fmtPts(q.low, q.indexSegment)} / {fmtPts(q.high, q.indexSegment)}
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                          {fmtPts(q.vwap)}
+                          {fmtPts(q.vwap, q.indexSegment)}
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
                           {q.rsi14.toFixed(1)}

@@ -1252,8 +1252,8 @@ async function runIndicesCommitteePipeline(forceMarket = false, manualTrigger = 
       const shortlist = idx.shortlistCandidates || idx.signals || [];
       const lockedSet = new Set(getLockedSignalsForScope('indices_aplus').map((x) => x.symbol));
       const { review, error, isRateLimited } = await generateDeskCommitteeReview(
-        'Indian Indices Desk',
-        'NIFTY 50, SENSEX, BANK NIFTY, FINNIFTY & NSE Sectoral Indices',
+        'F&O Desk (Indices & Stocks)',
+        'NIFTY 50, SENSEX, BANK NIFTY, FINNIFTY, Sectoral Indices & Flagship NSE F&O Stocks (RELIANCE, TCS, HDFCBANK, ICICIBANK, INFY, SBIN, etc.)',
         mapCandidatesForCommittee(shortlist, lockedSet),
         (idx.benchmarks || []).map((b) => ({ label: b.label, ltp: b.ltp, changePct: b.changePct })),
         cachedNews,
@@ -2743,6 +2743,109 @@ async function startServer() {
       });
     }
   });
+
+  // Live Instrument Search & Detail Lookup (Stocks, F&O, Commodities)
+  app.get('/api/market/search', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const q = String(req.query.q || '').trim();
+      const rawScope = String(req.query.scope || 'stocks').toLowerCase();
+      const scope =
+        rawScope === 'fno' || rawScope === 'commodities' ? rawScope : 'stocks';
+      if (!q) {
+        res.json({ results: [] });
+        return;
+      }
+      const searchRes = await runPythonEngine<{
+        ok: boolean;
+        results?: Array<{
+          symbol: string;
+          name: string;
+          exchange: string;
+          sector: string;
+          yahooTicker: string;
+          segment: string;
+          currency: string;
+          unit: string;
+          inWatchlist: boolean;
+        }>;
+      }>(
+        {
+          command: 'search_instruments',
+          query: q,
+          scope,
+        },
+        10000
+      );
+      const quoteLookup = new Map<string, { ltp: number; changePct: number }>();
+      for (const item of cachedMarket?.quotes || []) {
+        quoteLookup.set(String(item.symbol), {
+          ltp: Number(item.ltp ?? 0),
+          changePct: Number(item.changePct ?? 0),
+        });
+      }
+      if (scope === 'fno') {
+        for (const item of cachedIndices?.quotes || []) {
+          quoteLookup.set(String(item.symbol), {
+            ltp: Number(item.ltp ?? 0),
+            changePct: Number(item.changePct ?? 0),
+          });
+        }
+      } else if (scope === 'commodities') {
+        for (const item of cachedMsc?.quotes || []) {
+          quoteLookup.set(String(item.symbol), {
+            ltp: Number(item.ltp ?? 0),
+            changePct: Number(item.changePct ?? 0),
+          });
+        }
+      }
+      const results = (searchRes.results || []).map((r) => {
+        const hit = quoteLookup.get(r.symbol);
+        return hit ? { ...r, ltp: hit.ltp, changePct: hit.changePct } : r;
+      });
+      res.json({ results });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Instrument search failed',
+      });
+    }
+  });
+
+  app.get('/api/market/quote-detail', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const symbol = String(req.query.symbol || '').trim().toUpperCase();
+      const yahooTicker = String(req.query.ticker || '').trim();
+      const name = String(req.query.name || '').trim();
+      const rawScope = String(req.query.scope || 'stocks').toLowerCase();
+      const scope =
+        rawScope === 'fno' || rawScope === 'commodities' ? rawScope : 'stocks';
+      if (!symbol && !yahooTicker) {
+        res.status(400).json({ error: 'Symbol or ticker is required.' });
+        return;
+      }
+      const detail = await runPythonEngine<Record<string, unknown>>(
+        {
+          command: 'fetch_instrument_detail',
+          symbol,
+          yahooTicker,
+          name,
+          scope,
+        },
+        20000
+      );
+      if (!detail || detail.ok === false) {
+        res.status(404).json({
+          error: String(detail?.error || 'Could not load instrument details.'),
+        });
+        return;
+      }
+      res.json(detail);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load instrument details',
+      });
+    }
+  });
+
 
   // User Custom Alerts CRUD
   app.get('/api/alerts', requireAuth, (req: AuthenticatedRequest, res) => {

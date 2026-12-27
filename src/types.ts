@@ -336,7 +336,7 @@ export interface MscDashboardPayload {
   researchRunning?: boolean;
 }
 
-export type IndexSegment = 'CORE' | 'FNO_BROAD' | 'SECTORAL';
+export type IndexSegment = 'CORE' | 'FNO_BROAD' | 'SECTORAL' | 'FNO_STOCKS';
 
 export interface IndexMarketQuote extends MarketQuote {
   indexSegment?: IndexSegment;
@@ -493,4 +493,41 @@ export interface PaperPortfolioPayload {
   autoResolved: PaperTradeItem[];
   updatedAt: string;
 }
+
+export type InstrumentSearchScope = 'stocks' | 'fno' | 'commodities';
+
+export interface InstrumentSearchResult {
+  symbol: string;
+  name: string;
+  exchange: string;
+  sector: string;
+  yahooTicker: string;
+  segment: string;
+  currency: string;
+  unit: string;
+  inWatchlist: boolean;
+  ltp?: number;
+  changePct?: number;
+}
+
+export interface InstrumentDetailPayload {
+  symbol: string;
+  name: string;
+  sector: string;
+  exchange: string;
+  yahooTicker: string;
+  unit: string;
+  currency: string;
+  dataSource: string;
+  generatedAt: string;
+  quote: MarketQuote & { unit?: string; currency?: string; indexSegment?: IndexSegment; mscSegment?: MscSegment };
+  primaryDirection: 'BUY' | 'SELL';
+  signal: IntradaySignal & { unit?: string; currency?: string; indexSegment?: IndexSegment; mscSegment?: MscSegment };
+  buySetup: IntradaySignal & { unit?: string; currency?: string };
+  sellSetup: IntradaySignal & { unit?: string; currency?: string };
+  isQualified: boolean;
+  longTerm?: LongTermPick;
+  vixRegime?: VixRegime;
+}
+
 

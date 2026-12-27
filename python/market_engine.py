@@ -655,6 +655,47 @@ INDICES_WATCHLIST = [
     },
 ]
 
+_FNO_STOCK_SYMBOLS = [
+    "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "INFY",
+    "SBIN", "AXISBANK", "KOTAKBANK", "BHARTIARTL", "LT",
+    "SUNPHARMA", "BAJFINANCE", "HCLTECH", "MARUTI", "M&M",
+    "ITC", "TITAN", "TATASTEEL",
+]
+_WATCHLIST_BY_SYM = {w["symbol"]: w for w in WATCHLIST}
+for _sym in _FNO_STOCK_SYMBOLS:
+    _base = _WATCHLIST_BY_SYM.get(_sym)
+    if _base:
+        INDICES_WATCHLIST.append({
+            "symbol": _base["symbol"],
+            "name": _base["name"],
+            "sector": f"NSE F&O · {_base['sector']}",
+            "indexSegment": "FNO_STOCKS",
+            "yahooTicker": f"{_base['symbol']}.NS",
+            "upstoxKey": _base.get("upstoxKey"),
+            "angelToken": _base.get("angelToken"),
+            "basePrice": _base["basePrice"],
+        })
+
+INDICES_WATCHLIST.extend([
+    {
+        "symbol": "ADANIENT",
+        "name": "Adani Enterprises Ltd",
+        "sector": "NSE F&O · Conglomerate",
+        "indexSegment": "FNO_STOCKS",
+        "yahooTicker": "ADANIENT.NS",
+        "basePrice": 2286.80,
+    },
+    {
+        "symbol": "HAL",
+        "name": "Hindustan Aeronautics Ltd",
+        "sector": "NSE F&O · Aerospace & Defence",
+        "indexSegment": "FNO_STOCKS",
+        "yahooTicker": "HAL.NS",
+        "basePrice": 5678.00,
+    },
+])
+
+
 
 def http_json(url, headers=None, method="GET", body=None, timeout=4.0):
     req_headers = {
@@ -2977,6 +3018,7 @@ def handle_fetch_indices(payload):
     vix_regime = fetch_india_vix()
     up_bundle = fetch_upstox_live_bundle(brokers.get("upstox"), include_indices=True)
     up_indices = (up_bundle or {}).get("indices") or {}
+    up_quotes = (up_bundle or {}).get("quotes") or {}
 
     def process_idx_item(item):
         sym = item["symbol"]
@@ -2999,14 +3041,14 @@ def handle_fetch_indices(payload):
             daily_data = generate_deterministic_candles(item, count=60, mode="daily")
 
         bq = None
-        up_q = up_indices.get(sym)
+        up_q = up_indices.get(sym) or up_quotes.get(sym)
         if up_q:
             bq = {
                 "ltp": up_q["ltp"],
                 "prevClose": up_q["prevClose"],
                 "high": up_q["high"],
                 "low": up_q["low"],
-                "volume": 0,
+                "volume": up_q.get("volume", 0),
             }
 
         return analyze_stock(
@@ -3041,7 +3083,7 @@ def handle_fetch_indices(payload):
     yahoo_hits = sum(1 for r in results if r[1])
     data_source = (
         "Upstox Live API"
-        if up_indices
+        if (up_indices or up_quotes)
         else "NSE / BSE Public Feed"
         if yahoo_hits >= 3
         else "Cached Market Baseline"
@@ -3065,13 +3107,17 @@ def handle_fetch_indices(payload):
                 setup["score"] = round(setup["score"] + 1.1, 2)
             evaluate_quality_gates(setup, rs_label="NIFTY", vol_label=vol_lbl, vol_unit=vol_u)
 
-    # Stage-1 Gatekeeper: forward only qualified Index setups (no bulk 12-index trade dump, no hardcoded min/max cap)
+    # Stage-1 Gatekeeper: forward only qualified F&O Index & Stock setups (no bulk dump, no hardcoded min/max cap)
     shortlist_candidates, quant_rejections = select_qualified_shortlist(
         analyzed, payload.get("lockedSignals") or []
     )
     shortlist_candidates = sorted(
         shortlist_candidates,
-        key=lambda s: (0 if s.get("indexSegment") == "CORE" else 1, -int(s.get("gatesPassed") or 0), -float(s.get("score") or 0.0)),
+        key=lambda s: (
+            -int(s.get("gatesPassed") or 0),
+            -float(s.get("score") or 0.0),
+            0 if s.get("indexSegment") == "CORE" else 1,
+        ),
     )
     quotes = [a["quote"] for a in analyzed]
 
@@ -3114,11 +3160,12 @@ def handle_indices_live_ticks(payload):
     brokers = payload.get("brokers") or {}
     up_bundle = fetch_upstox_live_bundle(brokers.get("upstox"), include_indices=True)
     up_indices = (up_bundle or {}).get("indices") or {}
+    up_quotes = (up_bundle or {}).get("quotes") or {}
 
     def _fetch_one(item):
         sym = item["symbol"]
-        if sym in up_indices:
-            u = up_indices[sym]
+        u = up_indices.get(sym) or up_quotes.get(sym)
+        if u:
             return {
                 "symbol": sym,
                 "label": item["name"],
@@ -3129,7 +3176,7 @@ def handle_indices_live_ticks(payload):
                 "changePct": u["changePct"],
                 "high": u["high"],
                 "low": u["low"],
-                "volume": 0,
+                "volume": u.get("volume", 0),
                 "sparkline": [],
             }
         q = fetch_yahoo_quick_quote(item["yahooTicker"])
@@ -3153,7 +3200,7 @@ def handle_indices_live_ticks(payload):
             "sparkline": q["sparkline"],
         }
 
-    with ThreadPoolExecutor(max_workers=12) as pool:
+    with ThreadPoolExecutor(max_workers=16) as pool:
         rows = [r for r in pool.map(_fetch_one, INDICES_WATCHLIST) if r]
 
     core_map = {r["symbol"]: r for r in rows if r["symbol"] in ("NIFTY50", "SENSEX", "BANKNIFTY")}
@@ -3206,6 +3253,279 @@ def handle_indices_live_ticks(payload):
     }
 
 
+def handle_search_instruments(payload):
+    q = str(payload.get("query") or "").strip()
+    scope = str(payload.get("scope") or "stocks").lower()
+    if not q:
+        return {"ok": True, "results": []}
+
+    q_lower = q.lower()
+    results = []
+    seen = set()
+
+    def _add(item, exchange, segment, yahoo_ticker, unit="₹", currency="INR", in_wl=True):
+        key = yahoo_ticker.upper()
+        if key in seen:
+            return
+        seen.add(key)
+        results.append({
+            "symbol": item["symbol"],
+            "name": item["name"],
+            "exchange": exchange,
+            "sector": item.get("sector") or segment,
+            "yahooTicker": yahoo_ticker,
+            "segment": segment,
+            "currency": currency,
+            "unit": unit,
+            "inWatchlist": in_wl,
+        })
+
+    if scope == "commodities":
+        for item in MSC_WATCHLIST:
+            if (
+                q_lower in item["symbol"].lower()
+                or q_lower in item["name"].lower()
+                or q_lower in (item.get("sector") or "").lower()
+            ):
+                _add(
+                    item,
+                    "MCX Parity" if item.get("currency") == "INR" else "COMEX / Global",
+                    item.get("mscSegment") or "COMMODITY",
+                    item["yahooTicker"],
+                    unit=item.get("unit") or "₹",
+                    currency=item.get("currency") or "INR",
+                )
+    elif scope == "fno":
+        for item in INDICES_WATCHLIST:
+            if (
+                q_lower in item["symbol"].lower()
+                or q_lower in item["name"].lower()
+                or q_lower in (item.get("sector") or "").lower()
+            ):
+                seg = item.get("indexSegment") or "FNO_STOCKS"
+                exch = "BSE" if item.get("yahooTicker") == "^BSESN" else "NSE"
+                _add(item, exch, seg, item["yahooTicker"], unit="₹" if seg == "FNO_STOCKS" else "")
+    else:
+        for item in WATCHLIST:
+            if (
+                q_lower in item["symbol"].lower()
+                or q_lower in item["name"].lower()
+                or q_lower in (item.get("sector") or "").lower()
+            ):
+                _add(item, "NSE", "STOCK", f"{item['symbol']}.NS")
+
+    # Supplement with live Yahoo Finance search for stocks / F&O / global commodities
+    try:
+        search_query = q
+        url = (
+            "https://query1.finance.yahoo.com/v1/finance/search?q="
+            + urllib.parse.quote(search_query)
+            + "&quotesCount=10&newsCount=0"
+        )
+        data = http_json(url, timeout=5.0)
+        raw_quotes = data.get("quotes") or []
+        for rq in raw_quotes:
+            ticker = str(rq.get("symbol") or "").strip()
+            if not ticker or ticker.upper() in seen:
+                continue
+            qtype = str(rq.get("quoteType") or "").upper()
+            exch = str(rq.get("exchange") or "").upper()
+            short_name = str(rq.get("longname") or rq.get("shortname") or ticker).strip()
+            if scope == "commodities":
+                if qtype not in ("FUTURE", "ETF", "COMMODITY") and not ticker.endswith("=F"):
+                    continue
+                unit = "₹" if ticker.endswith((".NS", ".BO")) else "$"
+                cur = "INR" if unit == "₹" else "USD"
+                clean_sym = ticker.replace(".NS", "").replace(".BO", "").upper()
+                _add(
+                    {"symbol": clean_sym, "name": short_name, "sector": rq.get("typeDisp") or "Commodity"},
+                    exch or "GLOBAL",
+                    "COMMODITY",
+                    ticker,
+                    unit=unit,
+                    currency=cur,
+                    in_wl=False,
+                )
+            else:
+                # Prioritize NSE / BSE listings for Indian Stocks & F&O
+                is_india = ticker.endswith((".NS", ".BO")) or exch in ("NSI", "NSE", "BSE", "BOM")
+                if not is_india:
+                    continue
+                if qtype not in ("EQUITY", "INDEX", "ETF", ""):
+                    continue
+                clean_sym = ticker.replace(".NS", "").replace(".BO", "").upper()
+                # Avoid duplicate company if .NS already added
+                if any(r["symbol"] == clean_sym for r in results):
+                    continue
+                label_exch = "BSE" if (ticker.endswith(".BO") or exch in ("BSE", "BOM")) else "NSE"
+                seg = "INDEX" if qtype == "INDEX" else ("FNO_STOCKS" if scope == "fno" else "STOCK")
+                _add(
+                    {"symbol": clean_sym, "name": short_name, "sector": f"{label_exch} · {rq.get('sector') or qtype or 'Equity'}"},
+                    label_exch,
+                    seg,
+                    ticker,
+                    unit="" if qtype == "INDEX" else "₹",
+                    currency="INR",
+                    in_wl=False,
+                )
+            if len(results) >= 12:
+                break
+    except Exception:
+        pass
+
+    return {"ok": True, "results": results[:12]}
+
+
+def handle_instrument_detail(payload):
+    raw_sym = str(payload.get("symbol") or "").strip().upper()
+    raw_ticker = str(payload.get("yahooTicker") or "").strip()
+    scope = str(payload.get("scope") or "stocks").lower()
+    raw_name = str(payload.get("name") or "").strip()
+    if not raw_sym and not raw_ticker:
+        return {"ok": False, "error": "Missing symbol or ticker"}
+
+    # Match against known watchlists for accurate metadata, sector, and commodity INR conversion
+    matched_msc = next(
+        (m for m in MSC_WATCHLIST if m["symbol"] == raw_sym or (raw_ticker and m["yahooTicker"] == raw_ticker)),
+        None,
+    )
+    matched_idx = next(
+        (i for i in INDICES_WATCHLIST if i["symbol"] == raw_sym or (raw_ticker and i["yahooTicker"] == raw_ticker)),
+        None,
+    )
+    matched_wl = next((w for w in WATCHLIST if w["symbol"] == raw_sym), None)
+
+    is_commodity = scope == "commodities" or (matched_msc is not None and scope == "commodities")
+    if matched_msc and (scope == "commodities" or not matched_wl):
+        item = dict(matched_msc)
+        ticker = item["yahooTicker"]
+        exch = "MCX Parity" if item.get("currency") == "INR" else "COMEX / Global"
+        mult = _commodity_multiplier(item, fetch_usdinr_rate())
+    elif matched_idx and scope == "fno":
+        item = dict(matched_idx)
+        ticker = item["yahooTicker"]
+        exch = "BSE" if ticker == "^BSESN" else "NSE"
+        mult = 1.0
+    elif matched_wl:
+        item = dict(matched_wl)
+        ticker = raw_ticker or f"{item['symbol']}.NS"
+        item["yahooTicker"] = ticker
+        exch = "BSE" if ticker.endswith(".BO") else "NSE"
+        mult = 1.0
+    elif matched_idx:
+        item = dict(matched_idx)
+        ticker = item["yahooTicker"]
+        exch = "BSE" if ticker == "^BSESN" else "NSE"
+        mult = 1.0
+    else:
+        ticker = raw_ticker or (f"{raw_sym}.NS" if not raw_sym.startswith("^") and "=F" not in raw_sym else raw_sym)
+        clean_sym = raw_sym or ticker.replace(".NS", "").replace(".BO", "").upper()
+        is_usd = (not ticker.endswith((".NS", ".BO"))) and (not ticker.startswith("^"))
+        is_idx = ticker.startswith("^")
+        item = {
+            "symbol": clean_sym,
+            "name": raw_name or clean_sym,
+            "sector": "COMEX / Global Commodity" if is_commodity and is_usd else ("NSE Index" if is_idx else ("BSE Equity" if ticker.endswith(".BO") else "NSE Equity")),
+            "yahooTicker": ticker,
+            "unit": "" if is_idx else ("$" if is_usd else "₹"),
+            "currency": "USD" if is_usd else "INR",
+            "basePrice": 100.0,
+        }
+        exch = "GLOBAL" if is_usd else ("BSE" if ticker.endswith(".BO") else "NSE")
+        mult = 1.0
+
+    intraday_data = None
+    daily_data = None
+    try:
+        intraday_data = fetch_yahoo_candles(item["symbol"], interval="15m", range_str="5d", raw_ticker=ticker)
+        daily_data = fetch_yahoo_candles(item["symbol"], interval="1d", range_str="3mo", raw_ticker=ticker)
+    except Exception:
+        intraday_data = None
+        daily_data = None
+
+    if not intraday_data:
+        return {"ok": False, "error": f"Live market data is unavailable for {item['symbol']} ({ticker}). Please check the symbol and try again."}
+
+    if mult != 1.0:
+        intraday_data = _scale_candle_bundle(intraday_data, mult)
+        if daily_data:
+            daily_data = _scale_candle_bundle(daily_data, mult)
+
+    hourly_data = aggregate_hourly_candles(intraday_data["candles"])
+    if not daily_data:
+        daily_data = generate_deterministic_candles(item, count=60, mode="daily")
+
+    vix_regime = fetch_india_vix()
+    analyzed = analyze_stock(item, intraday_data, hourly_data, daily_data, vix_regime, None, None)
+
+    has_vol = float(analyzed["quote"].get("volume") or 0.0) > 0
+    if is_commodity:
+        vol_lbl = "Volume ≥ 1.15x" if has_vol else "Range Exp ≥ 1.35x"
+        vol_u = "20-bar avg" if has_vol else "20-bar range"
+        rs_label = "Commodities Median"
+    elif item.get("indexSegment") in ("CORE", "FNO_BROAD", "SECTORAL"):
+        vol_lbl = "Volume ≥ 1.45x" if has_vol else "Range Exp ≥ 1.35x"
+        vol_u = "20-bar avg" if has_vol else "20-bar range"
+        rs_label = "NIFTY"
+    else:
+        vol_lbl = "Volume ≥ 1.15x"
+        vol_u = "20-bar avg"
+        rs_label = "NIFTY"
+
+    for key in ("buySetup", "sellSetup"):
+        setup = analyzed[key]
+        setup.setdefault("sectorRelativeStrength", 0.0)
+        setup.setdefault("sectorStatus", "INLINE")
+        evaluate_quality_gates(setup, rs_label=rs_label, vol_label=vol_lbl, vol_unit=vol_u)
+
+    primary_dir = analyzed["primaryDirection"]
+    primary_setup = analyzed["buySetup"] if primary_dir == "BUY" else analyzed["sellSetup"]
+    gates = primary_setup.get("qualityGates") or []
+    g_map = {g["key"]: g["passed"] for g in gates}
+    is_qualified = (
+        int(primary_setup.get("gatesPassed") or 0) >= 5
+        and bool(g_map.get("mtf_aligned"))
+        and bool(g_map.get("momentum_score"))
+        and bool(g_map.get("volume_surge"))
+        and bool(g_map.get("backtest_edge"))
+        and bool(g_map.get("rr_oi_room"))
+    )
+
+    is_open = is_mcx_commodity_market_open() if is_commodity else is_indian_equity_market_open()
+    gen_at = datetime.now(tz=IST).isoformat() if is_open else last_nse_session_close_dt().isoformat()
+    unit = item.get("unit") if item.get("unit") is not None else ("₹" if not ticker.startswith("^") else "")
+    currency = item.get("currency") or "INR"
+    analyzed["quote"]["unit"] = unit
+    analyzed["quote"]["currency"] = currency
+    primary_setup["unit"] = unit
+    primary_setup["currency"] = currency
+    analyzed["buySetup"]["unit"] = unit
+    analyzed["buySetup"]["currency"] = currency
+    analyzed["sellSetup"]["unit"] = unit
+    analyzed["sellSetup"]["currency"] = currency
+
+    return {
+        "ok": True,
+        "symbol": item["symbol"],
+        "name": item["name"],
+        "sector": item["sector"],
+        "exchange": exch,
+        "yahooTicker": ticker,
+        "unit": unit,
+        "currency": currency,
+        "dataSource": "MCX & COMEX Live Feed" if is_commodity else "NSE / BSE Public Feed",
+        "generatedAt": gen_at,
+        "quote": analyzed["quote"],
+        "primaryDirection": primary_dir,
+        "signal": primary_setup,
+        "buySetup": analyzed["buySetup"],
+        "sellSetup": analyzed["sellSetup"],
+        "isQualified": is_qualified,
+        "longTerm": analyzed.get("longTerm"),
+        "vixRegime": vix_regime,
+    }
+
+
 def main():
     try:
         raw = sys.stdin.read()
@@ -3223,6 +3543,10 @@ def main():
             out = handle_fetch_indices(payload)
         elif cmd == "fetch_indices_live_ticks":
             out = handle_indices_live_ticks(payload)
+        elif cmd == "search_instruments":
+            out = handle_search_instruments(payload)
+        elif cmd == "fetch_instrument_detail":
+            out = handle_instrument_detail(payload)
         elif cmd == "test_broker":
             out = handle_test_broker(payload)
         elif cmd == "angelone_login":

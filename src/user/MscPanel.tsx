@@ -10,13 +10,14 @@ import {
   Filter,
   Minus,
   RefreshCw,
-  Search,
   ShieldAlert,
   ShieldCheck,
   TrendingDown,
   TrendingUp,
+  Wallet,
   XCircle,
 } from 'lucide-react';
+import { InstrumentSearchBar } from '../components/InstrumentSearchBar';
 import { PriceChart } from '../components/PriceChart';
 import { RiskCalculator } from '../components/RiskCalculator';
 import { apiRequest } from '../lib/api';
@@ -26,6 +27,7 @@ import type { MscDashboardPayload, MscQuote, MscSegment } from '../types';
 
 interface MscPanelProps {
   onCreateAlert: (symbol: string) => void;
+  onPaperTrade?: (symbol: string) => void;
   onQuotesLoaded?: (quotes: MscQuote[]) => void;
 }
 
@@ -51,6 +53,7 @@ function fmtPrice(val: number, unit?: string, maxFrac = 2): string {
 
 export const MscPanel: React.FC<MscPanelProps> = ({
   onCreateAlert,
+  onPaperTrade,
   onQuotesLoaded,
 }) => {
   const { theme } = useTheme();
@@ -571,17 +574,17 @@ export const MscPanel: React.FC<MscPanelProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Search Gold, Crude, Copper..."
-                  aria-label="Filter commodities"
-                  className="pl-8 pr-3 py-1.5 w-48 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                />
-              </div>
+              <InstrumentSearchBar
+                scope="commodities"
+                placeholder="Search Gold, Crude, Copper..."
+                query={query}
+                onQueryChange={setQuery}
+                localQuotes={data.quotes || []}
+                signalBySymbol={signalBySymbol}
+                onCreateAlert={onCreateAlert}
+                onPaperTrade={onPaperTrade}
+                inputClassName="w-52 sm:w-60"
+              />
 
               <button
                 type="button"
@@ -910,14 +913,26 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                       </p>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => onCreateAlert(activeSignal.symbol)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      <BellPlus className="w-3.5 h-3.5" />
-                      <span>Set Alert</span>
-                    </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {onPaperTrade && (
+                        <button
+                          type="button"
+                          onClick={() => onPaperTrade(activeSignal.symbol)}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <Wallet className="w-3.5 h-3.5" />
+                          <span>Paper Trade</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onCreateAlert(activeSignal.symbol)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <BellPlus className="w-3.5 h-3.5" />
+                        <span>Set Alert</span>
+                      </button>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
@@ -1348,6 +1363,16 @@ export const MscPanel: React.FC<MscPanelProps> = ({
                                 className="px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 bg-white dark:bg-slate-950 border border-blue-200 dark:border-blue-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-lg transition-colors cursor-pointer"
                               >
                                 Inspect
+                              </button>
+                            )}
+                            {onPaperTrade && (
+                              <button
+                                type="button"
+                                onClick={() => onPaperTrade(q.symbol)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800/80 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 rounded-lg transition-colors cursor-pointer"
+                              >
+                                <Wallet className="w-3.5 h-3.5" />
+                                <span>Paper</span>
                               </button>
                             )}
                             <button

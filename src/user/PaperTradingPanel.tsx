@@ -52,6 +52,17 @@ interface UnifiedSetup {
   stopLoss: number;
   riskRewardRatio: string;
   signalTimeIST?: string;
+  unit?: string;
+  isQualified?: boolean;
+}
+
+function fmtUnit(val: number, unit?: string, decimals = 2): string {
+  const safe = unit === undefined ? '₹' : unit;
+  const locale = safe === '$' ? 'en-US' : 'en-IN';
+  return `${safe}${val.toLocaleString(locale, {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  })}`;
 }
 
 function fmtInr(val: number, decimals = 2): string {
@@ -221,6 +232,8 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
           ? 'Core Benchmark'
           : s.indexSegment === 'FNO_BROAD'
           ? 'F&O Index'
+          : s.indexSegment === 'FNO_STOCKS'
+          ? 'F&O Stock'
           : 'Sectoral Index',
       direction: s.direction,
       ltp: liveLtpMap.get(s.symbol) ?? s.ltp,
@@ -230,26 +243,58 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
       stopLoss: s.stopLoss,
       riskRewardRatio: s.riskRewardRatio,
       signalTimeIST: s.signalTimeIST,
+      unit: s.indexSegment === 'FNO_STOCKS' ? '₹' : '',
+      isQualified: true,
     }));
   }, [indicesData?.signals, liveLtpMap]);
 
   const commoditySetups = useMemo<UnifiedSetup[]>(() => {
-    const list: MscSignal[] = mscData?.signals || [];
-    return list.map((s) => ({
-      symbol: s.symbol,
-      name: s.name,
-      segment: 'COMMODITY',
-      subLabel: s.sector,
-      direction: s.direction,
-      ltp: liveLtpMap.get(s.symbol) ?? s.ltp,
-      entryPrice: s.entryPrice,
-      targetPrice1: s.targetPrice1,
-      targetPrice2: s.targetPrice2,
-      stopLoss: s.stopLoss,
-      riskRewardRatio: s.riskRewardRatio,
-      signalTimeIST: s.signalTimeIST,
-    }));
-  }, [mscData?.signals, liveLtpMap]);
+    const signals: MscSignal[] = mscData?.signals || [];
+    const seen = new Set<string>();
+    const out: UnifiedSetup[] = signals.map((s) => {
+      seen.add(s.symbol);
+      return {
+        symbol: s.symbol,
+        name: s.name,
+        segment: 'COMMODITY',
+        subLabel: s.sector,
+        direction: s.direction,
+        ltp: liveLtpMap.get(s.symbol) ?? s.ltp,
+        entryPrice: s.entryPrice,
+        targetPrice1: s.targetPrice1,
+        targetPrice2: s.targetPrice2,
+        stopLoss: s.stopLoss,
+        riskRewardRatio: s.riskRewardRatio,
+        signalTimeIST: s.signalTimeIST,
+        unit: s.unit ?? (s.currency === 'USD' ? '$' : '₹'),
+        isQualified: true,
+      };
+    });
+    for (const q of mscData?.quotes || []) {
+      if (seen.has(q.symbol) || !q.ltp || q.ltp <= 0) continue;
+      const liveLtp = liveLtpMap.get(q.symbol) ?? q.ltp;
+      const dir: 'BUY' | 'SELL' = q.changePct >= 0 ? 'BUY' : 'SELL';
+      const t1 = Number((dir === 'BUY' ? liveLtp * 1.015 : liveLtp * 0.985).toFixed(2));
+      const t2 = Number((dir === 'BUY' ? liveLtp * 1.025 : liveLtp * 0.975).toFixed(2));
+      const sl = Number((dir === 'BUY' ? liveLtp * 0.99 : liveLtp * 1.01).toFixed(2));
+      out.push({
+        symbol: q.symbol,
+        name: q.name,
+        segment: 'COMMODITY',
+        subLabel: q.sector,
+        direction: dir,
+        ltp: liveLtp,
+        entryPrice: Number(liveLtp.toFixed(2)),
+        targetPrice1: t1,
+        targetPrice2: t2,
+        stopLoss: sl,
+        riskRewardRatio: '1:1.5',
+        unit: q.unit ?? (q.currency === 'USD' ? '$' : '₹'),
+        isQualified: false,
+      });
+    }
+    return out;
+  }, [mscData?.signals, mscData?.quotes, liveLtpMap]);
 
   const allSetups = useMemo(
     () => [...stockSetups, ...indexSetups, ...commoditySetups],
@@ -892,7 +937,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                   segmentTab === 'INDEX'
                     ? 'Search NIFTY 50, SENSEX, BANK NIFTY...'
                     : segmentTab === 'COMMODITY'
-                    ? 'Search MCX, VEDL, HINDALCO...'
+                    ? 'Search Gold, Silver, Crude Oil, Copper...'
                     : 'Search RELIANCE, HDFCBANK, TCS...'
                 }
                 aria-label="Filter setups"
@@ -947,6 +992,16 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                           <span className="font-display text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
                             {item.symbol}
                           </span>
+                          {item.isQualified === false && (
+                            <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                              Live
+                            </span>
+                          )}
+                          {item.isQualified === true && (
+                            <span className="text-[10px] font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                              Qualified
+                            </span>
+                          )}
                           {isSelected && (
                             <span className="text-[11px] font-semibold text-blue-700 dark:text-blue-400">
                               Loaded in Ticket
@@ -961,7 +1016,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
 
                       <div className="text-right shrink-0">
                         <div className="text-sm font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
-                          {item.segment === 'INDEX' ? fmtInr(item.ltp) : `₹${fmtInr(item.ltp)}`}
+                          {fmtUnit(item.ltp, item.unit)}
                         </div>
                         <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                           R:R {item.riskRewardRatio}
@@ -975,7 +1030,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                           Entry
                         </span>
                         <span className="font-semibold text-slate-900 dark:text-slate-100">
-                          ₹{fmtInr(item.entryPrice)}
+                          {fmtUnit(item.entryPrice, item.unit)}
                         </span>
                       </div>
                       <div>
@@ -983,7 +1038,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                           Target 1
                         </span>
                         <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                          ₹{fmtInr(item.targetPrice1)}
+                          {fmtUnit(item.targetPrice1, item.unit)}
                         </span>
                       </div>
                       <div>
@@ -991,7 +1046,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                           Target 2
                         </span>
                         <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                          ₹{fmtInr(item.targetPrice2)}
+                          {fmtUnit(item.targetPrice2, item.unit)}
                         </span>
                       </div>
                       <div>
@@ -999,7 +1054,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                           Stop Loss
                         </span>
                         <span className="font-semibold text-red-600 dark:text-red-400">
-                          ₹{fmtInr(item.stopLoss)}
+                          {fmtUnit(item.stopLoss, item.unit)}
                         </span>
                       </div>
                     </div>
@@ -1038,7 +1093,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({
                 <div className="text-right shrink-0">
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">Live Price</div>
                   <div className="text-lg font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
-                    ₹{fmtInr(activeSetup.ltp)}
+                    {fmtUnit(activeSetup.ltp, activeSetup.unit)}
                   </div>
                 </div>
               </div>

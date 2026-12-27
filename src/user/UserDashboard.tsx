@@ -26,6 +26,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { InstrumentSearchBar } from '../components/InstrumentSearchBar';
 import { PriceChart } from '../components/PriceChart';
 import { RiskCalculator } from '../components/RiskCalculator';
 import { ThemeToggle } from '../components/ThemeToggle';
@@ -861,6 +862,16 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2.5 self-start">
+                      <InstrumentSearchBar
+                        scope="stocks"
+                        placeholder="Search RELIANCE, TCS, HAL..."
+                        localQuotes={data.quotes || []}
+                        signalBySymbol={new Map((data.intradaySignals || []).map((s) => [s.symbol, s]))}
+                        onCreateAlert={openAlertSetupFor}
+                        onPaperTrade={(sym) => openPaperTradeFor(sym, 'STOCK')}
+                        inputClassName="w-52 sm:w-60"
+                      />
+
                       <button
                         type="button"
                         onClick={handleRefreshOpportunities}
@@ -1904,6 +1915,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
             {activeTab === 'msc' && (
               <MscPanel
                 onCreateAlert={openAlertSetupFor}
+                onPaperTrade={(sym) => openPaperTradeFor(sym, 'COMMODITY')}
                 onQuotesLoaded={setMscQuotes}
               />
             )}
