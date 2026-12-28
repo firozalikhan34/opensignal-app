@@ -4,6 +4,7 @@ import { ThemeToggle } from '../components/ThemeToggle';
 import type { AuthUser } from '../types';
 import { BrokerSettings } from './BrokerSettings';
 import { ResearchControl } from './ResearchControl';
+import { SmtpSettings } from './SmtpSettings';
 import { UserManagement } from './UserManagement';
 
 interface AdminLayoutProps {
@@ -55,6 +56,8 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
     ? 'users'
     : currentPath.startsWith('/admin/brokers')
     ? 'brokers'
+    : currentPath.startsWith('/admin/smtp')
+    ? 'smtp'
     : 'research';
 
   return (
@@ -87,6 +90,15 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
               }`}
             >
               Broker APIs
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('/admin/smtp')}
+              className={`hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeSection === 'smtp' ? 'text-slate-900 dark:text-slate-100 underline underline-offset-4' : ''
+              }`}
+            >
+              Email SMTP
             </button>
             <button
               type="button"
@@ -123,6 +135,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-8">
         {activeSection === 'research' && <ResearchControl />}
         {activeSection === 'brokers' && <BrokerSettings />}
+        {activeSection === 'smtp' && <SmtpSettings adminEmail={user.email} />}
         {activeSection === 'users' && <UserManagement currentAdminId={user.id} />}
       </main>
     </div>

@@ -366,6 +366,14 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     onUserUpdate(res.user);
   };
 
+  const handleToggleEmail = async (enabled: boolean) => {
+    const res = await apiRequest<{ user: AuthUser }>('/api/auth/preferences', {
+      method: 'PATCH',
+      body: JSON.stringify({ emailEnabled: enabled }),
+    });
+    onUserUpdate(res.user);
+  };
+
   const openAlertSetupFor = (sym: string) => {
     setAlertPreselect(sym);
     setActiveTab('alerts');
@@ -1951,11 +1959,13 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                 alerts={data.alerts || []}
                 quotes={[...(data.quotes || []), ...mscQuotes, ...indexQuotes]}
                 pushEnabled={user.pushEnabled}
+                emailEnabled={user.emailEnabled !== false}
                 preselectedSymbol={alertPreselect}
                 onAlertsChanged={(nextAlerts) =>
                   setData((prev) => (prev ? { ...prev, alerts: nextAlerts } : prev))
                 }
                 onTogglePushPreference={handleTogglePush}
+                onToggleEmailPreference={handleToggleEmail}
               />
             )}
 

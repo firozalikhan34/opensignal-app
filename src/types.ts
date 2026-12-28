@@ -5,6 +5,7 @@ export interface AuthUser {
   role: 'admin' | 'user';
   status: 'active' | 'suspended';
   pushEnabled: boolean;
+  emailEnabled?: boolean;
   createdAt: string;
 }
 
@@ -425,6 +426,46 @@ export interface AdminOverview {
     marketBias: string;
     note: string;
   }>;
+}
+
+export type SmtpSecurityMode = 'starttls' | 'ssl' | 'none';
+
+export type EmailEventType =
+  | 'NEW_RECOMMENDATION'
+  | 'ALERT_TRIGGERED'
+  | 'RECOMMENDATION_TRIGGERED'
+  | 'MARKET_NEWS'
+  | 'TEST';
+
+export interface EmailLogItem {
+  id: string;
+  timestamp: string;
+  eventType: EmailEventType;
+  recipient: string;
+  subject: string;
+  status: 'SENT' | 'FAILED';
+  error?: string;
+}
+
+export interface SmtpOverview {
+  enabled: boolean;
+  host: string;
+  port: number;
+  security: SmtpSecurityMode;
+  username: string;
+  hasPassword: boolean;
+  passwordMasked: string;
+  fromName: string;
+  fromEmail: string;
+  replyTo: string;
+  notifyNewRecommendation: boolean;
+  notifyAlertTriggered: boolean;
+  notifyRecommendationTriggered: boolean;
+  notifyMarketNews: boolean;
+  lastTestedAt: string | null;
+  lastStatus: string | null;
+  eligibleRecipients: number;
+  recentLogs: EmailLogItem[];
 }
 
 export type PaperTradeSegment = 'STOCK' | 'INDEX' | 'COMMODITY';

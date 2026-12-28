@@ -164,6 +164,7 @@ export function sanitizeUser(user: UserRecord) {
     role: user.role,
     status: user.status,
     pushEnabled: user.pushEnabled,
+    emailEnabled: user.emailEnabled !== false,
     createdAt: user.createdAt,
   };
 }

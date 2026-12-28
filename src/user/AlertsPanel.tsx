@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Bell, BellOff, CheckCircle2, Plus, Trash2 } from 'lucide-react';
+import { Bell, BellOff, CheckCircle2, Mail, Plus, Trash2 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import {
   getNotificationPermission,
@@ -13,9 +13,11 @@ interface AlertsPanelProps {
   alerts: UserAlert[];
   quotes: MarketQuote[];
   pushEnabled: boolean;
+  emailEnabled?: boolean;
   preselectedSymbol?: string | null;
   onAlertsChanged: (nextAlerts: UserAlert[]) => void;
   onTogglePushPreference: (enabled: boolean) => Promise<void>;
+  onToggleEmailPreference?: (enabled: boolean) => Promise<void>;
 }
 
 const CONDITION_OPTIONS: Array<{
@@ -39,9 +41,11 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
   alerts,
   quotes,
   pushEnabled,
+  emailEnabled = true,
   preselectedSymbol,
   onAlertsChanged,
   onTogglePushPreference,
+  onToggleEmailPreference,
 }) => {
   const initialSymbol = preselectedSymbol || quotes[0]?.symbol || 'RELIANCE';
   const [symbol, setSymbol] = useState(initialSymbol);
@@ -151,33 +155,56 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={handleEnablePush}
-          className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-            pushEnabled && permState === 'granted'
-              ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/60'
-              : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
-          }`}
-        >
-          {pushEnabled && permState === 'granted' ? (
-            <>
-              <Bell className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-              <span>Push Notifications Enabled</span>
-            </>
-          ) : (
-            <>
-              <BellOff className="w-4 h-4 text-slate-500 dark:text-slate-400" />
-              <span>
-                {isNotificationSupported()
-                  ? permState === 'denied'
-                    ? 'Browser Notifications Blocked'
-                    : 'Enable Push Alerts'
-                  : 'In-App Alerts Active'}
-              </span>
-            </>
+        <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-center shrink-0">
+          {onToggleEmailPreference && (
+            <button
+              type="button"
+              onClick={() => void onToggleEmailPreference(!emailEnabled)}
+              className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                emailEnabled
+                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/60'
+                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Mail
+                className={`w-4 h-4 ${
+                  emailEnabled
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-slate-400 dark:text-slate-500'
+                }`}
+              />
+              <span>{emailEnabled ? 'Email Alerts On' : 'Email Alerts Off'}</span>
+            </button>
           )}
-        </button>
+
+          <button
+            type="button"
+            onClick={handleEnablePush}
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              pushEnabled && permState === 'granted'
+                ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/60'
+                : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+            }`}
+          >
+            {pushEnabled && permState === 'granted' ? (
+              <>
+                <Bell className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                <span>Push Notifications Enabled</span>
+              </>
+            ) : (
+              <>
+                <BellOff className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                <span>
+                  {isNotificationSupported()
+                    ? permState === 'denied'
+                      ? 'Browser Notifications Blocked'
+                      : 'Enable Push Alerts'
+                    : 'In-App Alerts Active'}
+                </span>
+              </>
+            )}
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

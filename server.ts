@@ -17,6 +17,17 @@ import {
   generateDeskCommitteeReview,
   generateMorningResearch,
 } from './server/geminiResearch.ts';
+import {
+  getEligibleEmailUsers,
+  isValidEmail,
+  notifyAlertTriggered,
+  notifyNewRecommendation,
+  notifyRecommendationTriggered,
+  processHighImpactNewsEmails,
+  sendTestSmtpEmail,
+  stripHeaderBreaks,
+  validateSmtpHost,
+} from './server/mailer.ts';
 import { runPythonEngine } from './server/pythonBridge.ts';
 import {
   hashPassword,
@@ -34,6 +45,7 @@ import {
   type SignalOutcomeCategory,
   type SignalOutcomeRecord,
   type SignalScope,
+  type SmtpSecurityMode,
   type UserAlertRecord,
   type UserRecord,
 } from './server/storage.ts';
@@ -741,6 +753,7 @@ async function getFreshMarketAnalysis(force = false, includeNews = false): Promi
     }
     if (result.marketNews && result.marketNews.length > 0) {
       cachedNews = result.marketNews;
+      void processHighImpactNewsEmails(cachedNews).catch(() => undefined);
     }
     cachedMarket = result;
     cachedMarketAt = Date.now();
@@ -1433,6 +1446,15 @@ async function evaluateUserAlerts(userId: string, quotes: PythonAnalysisOutput['
     writeStore(store);
   }
 
+  if (newlyTriggered.length > 0) {
+    const owner = store.users.find((u) => u.id === userId);
+    if (owner) {
+      for (const alert of newlyTriggered) {
+        void notifyAlertTriggered(alert, owner).catch(() => undefined);
+      }
+    }
+  }
+
   return {
     alerts: store.alerts.filter((a) => a.userId === userId),
     newlyTriggered,
@@ -1512,6 +1534,8 @@ function syncDesksIntoSignalTrackRecord(desks: DeskSyncInput[]) {
   const store = readStore();
   const dateIST = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
   let changed = false;
+  const newlyAddedSignals: Array<{ category: SignalOutcomeCategory; sig: PythonSignalItem }> = [];
+  const newlyResolvedOutcomes: SignalOutcomeRecord[] = [];
 
   const quotesByCategory = new Map<SignalOutcomeCategory, Map<string, { symbol: string; ltp: number; name?: string; sector?: string }>>();
   const globalQuotesBySym = new Map<string, { symbol: string; ltp: number; name?: string; sector?: string }>();
@@ -1567,6 +1591,7 @@ function syncDesksIntoSignalTrackRecord(desks: DeskSyncInput[]) {
           resolvedAt: null,
           source: 'LIVE',
         });
+        newlyAddedSignals.push({ category: desk.category, sig });
         changed = true;
       }
     }
@@ -1607,6 +1632,7 @@ function syncDesksIntoSignalTrackRecord(desks: DeskSyncInput[]) {
       item.returnR = res.returnR;
       item.resolvedAt = res.resolvedAt;
       item.hitTimeIST = formatShortTimeIST(res.resolvedAt);
+      newlyResolvedOutcomes.push({ ...item });
       changed = true;
     }
   }
@@ -1638,6 +1664,7 @@ function syncDesksIntoSignalTrackRecord(desks: DeskSyncInput[]) {
         item.returnR = Number((Math.abs(ltp - item.entryPrice) / riskUnit).toFixed(2));
         item.resolvedAt = nowIso;
         item.hitTimeIST = formatShortTimeIST(nowIso);
+        newlyResolvedOutcomes.push({ ...item });
         changed = true;
       } else if (item.status === 'OPEN' && ltp >= item.targetPrice1) {
         const nowIso = new Date().toISOString();
@@ -1648,6 +1675,7 @@ function syncDesksIntoSignalTrackRecord(desks: DeskSyncInput[]) {
         item.returnR = Number((Math.abs(item.targetPrice1 - item.entryPrice) / riskUnit).toFixed(2));
         item.resolvedAt = nowIso;
         item.hitTimeIST = formatShortTimeIST(nowIso);
+        newlyResolvedOutcomes.push({ ...item });
         changed = true;
       } else if (item.status === 'OPEN' && ltp <= item.stopLoss) {
         const nowIso = new Date().toISOString();
@@ -1658,6 +1686,7 @@ function syncDesksIntoSignalTrackRecord(desks: DeskSyncInput[]) {
         item.returnR = -1.0;
         item.resolvedAt = nowIso;
         item.hitTimeIST = formatShortTimeIST(nowIso);
+        newlyResolvedOutcomes.push({ ...item });
         changed = true;
       }
     } else {
@@ -1670,6 +1699,7 @@ function syncDesksIntoSignalTrackRecord(desks: DeskSyncInput[]) {
         item.returnR = Number((Math.abs(item.entryPrice - ltp) / riskUnit).toFixed(2));
         item.resolvedAt = nowIso;
         item.hitTimeIST = formatShortTimeIST(nowIso);
+        newlyResolvedOutcomes.push({ ...item });
         changed = true;
       } else if (item.status === 'OPEN' && ltp <= item.targetPrice1) {
         const nowIso = new Date().toISOString();
@@ -1680,6 +1710,7 @@ function syncDesksIntoSignalTrackRecord(desks: DeskSyncInput[]) {
         item.returnR = Number((Math.abs(item.entryPrice - item.targetPrice1) / riskUnit).toFixed(2));
         item.resolvedAt = nowIso;
         item.hitTimeIST = formatShortTimeIST(nowIso);
+        newlyResolvedOutcomes.push({ ...item });
         changed = true;
       } else if (item.status === 'OPEN' && ltp >= item.stopLoss) {
         const nowIso = new Date().toISOString();
@@ -1690,6 +1721,7 @@ function syncDesksIntoSignalTrackRecord(desks: DeskSyncInput[]) {
         item.returnR = -1.0;
         item.resolvedAt = nowIso;
         item.hitTimeIST = formatShortTimeIST(nowIso);
+        newlyResolvedOutcomes.push({ ...item });
         changed = true;
       }
     }
@@ -1698,6 +1730,42 @@ function syncDesksIntoSignalTrackRecord(desks: DeskSyncInput[]) {
   store.signalHistory = store.signalHistory.slice(0, 400);
   if (changed) {
     writeStore(store);
+  }
+
+  if (newlyAddedSignals.length > 0) {
+    for (const { category, sig } of newlyAddedSignals) {
+      const briefRef =
+        category === 'INDICES'
+          ? cachedIndicesBrief
+          : category === 'COMMODITIES'
+          ? cachedMscBrief
+          : cachedBrief;
+      const thesis = briefRef?.approvedSetups?.find((x) => x.symbol === sig.symbol)?.thesis;
+      void notifyNewRecommendation({
+        dateIST,
+        category,
+        symbol: sig.symbol,
+        name: sig.name,
+        sector: sig.sector,
+        direction: sig.direction,
+        entryPrice: sig.entryPrice,
+        targetPrice1: sig.targetPrice1,
+        targetPrice2: sig.targetPrice2,
+        stopLoss: sig.stopLoss,
+        riskRewardRatio: sig.riskRewardRatio,
+        score: sig.score,
+        conviction: sig.conviction,
+        aiThesis: thesis,
+        signalTimeIST: sig.signalTimeIST,
+        unit: typeof sig.unit === 'string' ? sig.unit : undefined,
+      }).catch(() => undefined);
+    }
+  }
+
+  if (newlyResolvedOutcomes.length > 0) {
+    for (const outcome of newlyResolvedOutcomes) {
+      void notifyRecommendationTriggered(outcome).catch(() => undefined);
+    }
   }
 
   const resolved = store.signalHistory.filter((h) => h.status !== 'OPEN');
@@ -2142,8 +2210,16 @@ async function startServer() {
       res.status(404).json({ error: 'User not found' });
       return;
     }
+    let updated = false;
     if (typeof req.body?.pushEnabled === 'boolean') {
       store.users[idx].pushEnabled = req.body.pushEnabled;
+      updated = true;
+    }
+    if (typeof req.body?.emailEnabled === 'boolean') {
+      store.users[idx].emailEnabled = req.body.emailEnabled;
+      updated = true;
+    }
+    if (updated) {
       writeStore(store);
     }
     res.json({ user: sanitizeUser(store.users[idx]) });
@@ -3485,6 +3561,7 @@ async function startServer() {
       role,
       status: 'active',
       pushEnabled: true,
+      emailEnabled: true,
       createdAt: new Date().toISOString(),
     };
     store.users.unshift(created);
@@ -3542,6 +3619,130 @@ async function startServer() {
       briefError: cachedBriefError,
       researchLog: store.researchLog,
     });
+  });
+
+  // Admin Email SMTP Configuration & Delivery Logs
+  app.get('/api/admin/smtp', requireAdmin, (_req, res) => {
+    const store = readStore();
+    const cfg = store.smtpConfig;
+    res.json({
+      enabled: cfg.enabled,
+      host: cfg.host,
+      port: cfg.port,
+      security: cfg.security,
+      username: cfg.username,
+      hasPassword: Boolean(cfg.password),
+      passwordMasked: maskSecret(cfg.password),
+      fromName: cfg.fromName,
+      fromEmail: cfg.fromEmail,
+      replyTo: cfg.replyTo,
+      notifyNewRecommendation: cfg.notifyNewRecommendation,
+      notifyAlertTriggered: cfg.notifyAlertTriggered,
+      notifyRecommendationTriggered: cfg.notifyRecommendationTriggered,
+      notifyMarketNews: cfg.notifyMarketNews,
+      lastTestedAt: cfg.lastTestedAt,
+      lastStatus: cfg.lastStatus,
+      eligibleRecipients: getEligibleEmailUsers().length,
+      recentLogs: store.emailLogs.slice(0, 60),
+    });
+  });
+
+  app.put('/api/admin/smtp', requireAdmin, (req, res) => {
+    const store = readStore();
+    const cfg = store.smtpConfig;
+
+    const enabled = Boolean(req.body?.enabled);
+    const hostInput = String(req.body?.host ?? cfg.host).trim();
+    if (hostInput) {
+      const hostCheck = validateSmtpHost(hostInput);
+      if (!hostCheck.ok) {
+        res.status(400).json({ error: hostCheck.error || 'Invalid SMTP host' });
+        return;
+      }
+      cfg.host = hostCheck.host;
+    } else if (enabled) {
+      res.status(400).json({ error: 'SMTP host is required when email alerts are enabled' });
+      return;
+    } else {
+      cfg.host = '';
+    }
+
+    const rawPort = Number(req.body?.port ?? cfg.port);
+    if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
+      res.status(400).json({ error: 'SMTP port must be a whole number between 1 and 65535' });
+      return;
+    }
+    cfg.port = rawPort;
+
+    const secInput = String(req.body?.security ?? cfg.security).toLowerCase();
+    const security: SmtpSecurityMode =
+      secInput === 'ssl' ? 'ssl' : secInput === 'none' ? 'none' : 'starttls';
+    cfg.security = security;
+
+    if (typeof req.body?.username === 'string') {
+      cfg.username = stripHeaderBreaks(req.body.username);
+    }
+    if (typeof req.body?.password === 'string' && req.body.password.trim()) {
+      cfg.password = req.body.password.trim();
+    }
+    if (typeof req.body?.fromName === 'string') {
+      cfg.fromName = stripHeaderBreaks(req.body.fromName).slice(0, 80) || 'SignalDesk Alerts';
+    }
+
+    const fromEmailInput = stripHeaderBreaks(String(req.body?.fromEmail ?? cfg.fromEmail));
+    if (fromEmailInput && !isValidEmail(fromEmailInput)) {
+      res.status(400).json({ error: 'Please provide a valid From Email address' });
+      return;
+    }
+    if (enabled && !fromEmailInput) {
+      res.status(400).json({ error: 'From Email is required when email alerts are enabled' });
+      return;
+    }
+    cfg.fromEmail = fromEmailInput;
+
+    const replyToInput = stripHeaderBreaks(String(req.body?.replyTo ?? cfg.replyTo));
+    if (replyToInput && !isValidEmail(replyToInput)) {
+      res.status(400).json({ error: 'Please provide a valid Reply-To email address' });
+      return;
+    }
+    cfg.replyTo = replyToInput;
+
+    if (typeof req.body?.notifyNewRecommendation === 'boolean') {
+      cfg.notifyNewRecommendation = req.body.notifyNewRecommendation;
+    }
+    if (typeof req.body?.notifyAlertTriggered === 'boolean') {
+      cfg.notifyAlertTriggered = req.body.notifyAlertTriggered;
+    }
+    if (typeof req.body?.notifyRecommendationTriggered === 'boolean') {
+      cfg.notifyRecommendationTriggered = req.body.notifyRecommendationTriggered;
+    }
+    if (typeof req.body?.notifyMarketNews === 'boolean') {
+      cfg.notifyMarketNews = req.body.notifyMarketNews;
+    }
+
+    cfg.enabled = enabled;
+    cfg.lastStatus = enabled
+      ? 'Saved (click Send Test Email to verify)'
+      : 'Disabled';
+
+    writeStore(store);
+    res.json({ ok: true, message: 'Email SMTP settings saved successfully' });
+  });
+
+  app.post('/api/admin/smtp/test', requireAdmin, async (req: AuthenticatedRequest, res) => {
+    const store = readStore();
+    const recipient = stripHeaderBreaks(
+      String(req.body?.recipient || req.authUser?.email || '')
+    );
+    const result = await sendTestSmtpEmail(store.smtpConfig, recipient);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.delete('/api/admin/smtp/logs', requireAdmin, (_req, res) => {
+    const store = readStore();
+    store.emailLogs = [];
+    writeStore(store);
+    res.json({ ok: true });
   });
 
   // Vite dev middleware or production static assets

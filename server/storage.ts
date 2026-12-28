@@ -10,7 +10,45 @@ export interface UserRecord {
   role: 'admin' | 'user';
   status: 'active' | 'suspended';
   pushEnabled: boolean;
+  emailEnabled?: boolean;
   createdAt: string;
+}
+
+export type SmtpSecurityMode = 'starttls' | 'ssl' | 'none';
+
+export interface SmtpConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  security: SmtpSecurityMode;
+  username: string;
+  password: string;
+  fromName: string;
+  fromEmail: string;
+  replyTo: string;
+  notifyNewRecommendation: boolean;
+  notifyAlertTriggered: boolean;
+  notifyRecommendationTriggered: boolean;
+  notifyMarketNews: boolean;
+  lastTestedAt: string | null;
+  lastStatus: string | null;
+}
+
+export type EmailEventType =
+  | 'NEW_RECOMMENDATION'
+  | 'ALERT_TRIGGERED'
+  | 'RECOMMENDATION_TRIGGERED'
+  | 'MARKET_NEWS'
+  | 'TEST';
+
+export interface EmailLogRecord {
+  id: string;
+  timestamp: string;
+  eventType: EmailEventType;
+  recipient: string;
+  subject: string;
+  status: 'SENT' | 'FAILED';
+  error?: string;
 }
 
 export interface UpstoxBrokerConfig {
@@ -219,6 +257,9 @@ export interface PaperTradeRecord {
 export interface StoreData {
   users: UserRecord[];
   brokers: BrokerConfigs;
+  smtpConfig: SmtpConfig;
+  emailLogs: EmailLogRecord[];
+  emailedEventKeys: string[];
   alerts: UserAlertRecord[];
   signalHistory: SignalOutcomeRecord[];
   lockedSignals: LockedSignalRecord[];
@@ -232,6 +273,26 @@ export interface StoreData {
     marketBias: string;
     note: string;
   }>;
+}
+
+export function createDefaultSmtpConfig(): SmtpConfig {
+  return {
+    enabled: false,
+    host: '',
+    port: 587,
+    security: 'starttls',
+    username: '',
+    password: '',
+    fromName: 'SignalDesk Alerts',
+    fromEmail: '',
+    replyTo: '',
+    notifyNewRecommendation: true,
+    notifyAlertTriggered: true,
+    notifyRecommendationTriggered: true,
+    notifyMarketNews: true,
+    lastTestedAt: null,
+    lastStatus: 'Not configured',
+  };
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -268,6 +329,7 @@ function createInitialStore(): StoreData {
         role: 'admin',
         status: 'active',
         pushEnabled: true,
+        emailEnabled: true,
         createdAt: now,
       },
       {
@@ -278,6 +340,7 @@ function createInitialStore(): StoreData {
         role: 'user',
         status: 'active',
         pushEnabled: true,
+        emailEnabled: true,
         createdAt: now,
       },
     ],
@@ -304,6 +367,9 @@ function createInitialStore(): StoreData {
         lastStatus: 'Not configured',
       },
     },
+    smtpConfig: createDefaultSmtpConfig(),
+    emailLogs: [],
+    emailedEventKeys: [],
     alerts: [
       {
         id: 'alt_seed_1',
@@ -368,6 +434,24 @@ export function readStore(): StoreData {
   }
   if (!Array.isArray(parsed.paperTrades)) {
     parsed.paperTrades = [];
+  }
+  if (!parsed.smtpConfig) {
+    parsed.smtpConfig = createDefaultSmtpConfig();
+  } else {
+    parsed.smtpConfig = { ...createDefaultSmtpConfig(), ...parsed.smtpConfig };
+  }
+  if (!Array.isArray(parsed.emailLogs)) {
+    parsed.emailLogs = [];
+  }
+  if (!Array.isArray(parsed.emailedEventKeys)) {
+    parsed.emailedEventKeys = [];
+  }
+  if (Array.isArray(parsed.users)) {
+    for (const u of parsed.users) {
+      if (typeof u.emailEnabled !== 'boolean') {
+        u.emailEnabled = true;
+      }
+    }
   }
   if (parsed.brokers?.angelone) {
     parsed.brokers.angelone.mpin = parsed.brokers.angelone.mpin || '';
