@@ -150,12 +150,41 @@ export function getEligibleEmailUsers(): UserRecord[] {
   );
 }
 
+export function normalizeSecurityForPort(
+  port: number,
+  security: SmtpConfig['security']
+): SmtpConfig['security'] {
+  if (port === 465) return 'ssl';
+  if ((port === 587 || port === 2525) && security === 'ssl') return 'starttls';
+  return security;
+}
+
+function probeTcpPort(host: string, port: number, timeoutMs = 3000): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = net.createConnection({ host, port, family: 4, timeout: timeoutMs });
+    sock.once('connect', () => {
+      sock.destroy();
+      resolve(true);
+    });
+    sock.once('timeout', () => {
+      sock.destroy();
+      resolve(false);
+    });
+    sock.once('error', () => {
+      sock.destroy();
+      resolve(false);
+    });
+  });
+}
+
 function buildTransporter(config: SmtpConfig) {
   const hostCheck = validateSmtpHost(config.host);
   if (!hostCheck.ok) {
     throw new Error(hostCheck.error || 'Invalid SMTP host');
   }
-  const secure = config.security === 'ssl';
+  const effectivePort = Number(config.port) || (config.security === 'ssl' ? 465 : 587);
+  const effectiveSecurity = normalizeSecurityForPort(effectivePort, config.security);
+  const secure = effectiveSecurity === 'ssl';
   const auth =
     config.username && config.password
       ? { user: config.username, pass: config.password }
@@ -163,18 +192,20 @@ function buildTransporter(config: SmtpConfig) {
 
   return nodemailer.createTransport({
     host: hostCheck.host,
-    port: Number(config.port) || (secure ? 465 : 587),
+    port: effectivePort,
+    family: 4,
     secure,
-    requireTLS: config.security === 'starttls',
-    ignoreTLS: config.security === 'none',
+    requireTLS: effectiveSecurity === 'starttls',
+    ignoreTLS: effectiveSecurity === 'none',
     auth,
-    connectionTimeout: 10000,
-    greetingTimeout: 10000,
-    socketTimeout: 15000,
+    connectionTimeout: 15000,
+    greetingTimeout: 15000,
+    socketTimeout: 20000,
     tls: {
       minVersion: 'TLSv1.2',
+      servername: hostCheck.host,
     },
-  });
+  } as Parameters<typeof nodemailer.createTransport>[0]);
 }
 
 function formatFromHeader(config: SmtpConfig): string {
@@ -364,17 +395,45 @@ export async function sendTestSmtpEmail(
   );
   const text = `SignalDesk SMTP Test Email\n\nYour SMTP configuration (${config.host}:${config.port}, ${config.security.toUpperCase()}) is working.\nSent at (IST): ${sentAtIST}`;
 
-  const res = await sendSingleEmail(config, 'TEST', recipient, subject, html, text);
+  const effectiveSecurity = normalizeSecurityForPort(config.port, config.security);
+  const effectiveConfig: SmtpConfig = {
+    ...config,
+    host: hostCheck.host,
+    security: effectiveSecurity,
+  };
+
+  const res = await sendSingleEmail(effectiveConfig, 'TEST', recipient, subject, html, text);
+
+  let finalMessage = res.ok
+    ? `Test email sent successfully to ${stripHeaderBreaks(recipient)}`
+    : res.error || 'Failed to send test email';
+
+  if (!res.ok && res.error && /timeout|timed?\s*out|greeting never received|econnrefused/i.test(res.error)) {
+    const altPort = effectiveConfig.port === 465 ? 587 : 465;
+    const altLabel = altPort === 465 ? '465 (SSL/TLS)' : '587 (STARTTLS)';
+    const altReachable = await probeTcpPort(hostCheck.host, altPort, 3000);
+
+    if (effectiveConfig.port === 25) {
+      finalMessage = `Connection timeout on port 25 — cloud hosting blocks outbound port 25 by default.${
+        altReachable
+          ? ` Switch to Port ${altLabel} (reachable) and try again.`
+          : ' Try Port 587 (STARTTLS) or 465 (SSL/TLS).'
+      }`;
+    } else if (altReachable) {
+      finalMessage = `${res.error} on ${hostCheck.host}:${effectiveConfig.port} (${effectiveSecurity.toUpperCase()}). Port ${altLabel} is reachable — switch to ${altLabel}, save, and test again.`;
+    } else {
+      finalMessage = `${res.error} connecting to ${hostCheck.host}:${effectiveConfig.port} (${effectiveSecurity.toUpperCase()}). Double-check the SMTP host name, firewall rules, or try Port 465 (SSL/TLS) / 587 (STARTTLS).`;
+    }
+  }
+
   const store = readStore();
   store.smtpConfig.lastTestedAt = new Date().toISOString();
   store.smtpConfig.lastStatus = res.ok
     ? `Verified — test email sent to ${stripHeaderBreaks(recipient)}`
-    : `Test failed: ${res.error}`;
+    : `Test failed: ${finalMessage.slice(0, 180)}`;
   writeStore(store);
 
-  return res.ok
-    ? { ok: true, message: `Test email sent successfully to ${stripHeaderBreaks(recipient)}` }
-    : { ok: false, message: res.error || 'Failed to send test email' };
+  return { ok: res.ok, message: finalMessage };
 }
 
 export interface NewRecommendationEmailInput {

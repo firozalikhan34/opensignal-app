@@ -139,7 +139,17 @@ export const SmtpSettings: React.FC<SmtpSettingsProps> = ({ adminEmail }) => {
     try {
       const res = await apiRequest<{ ok: boolean; message: string }>('/api/admin/smtp/test', {
         method: 'POST',
-        body: JSON.stringify({ recipient: testRecipient.trim() }),
+        body: JSON.stringify({
+          recipient: testRecipient.trim(),
+          host: host.trim(),
+          port: Number(port) || 587,
+          security,
+          username: username.trim(),
+          password,
+          fromName: fromName.trim(),
+          fromEmail: fromEmail.trim(),
+          replyTo: replyTo.trim(),
+        }),
       });
       setFeedback({ type: res.ok ? 'ok' : 'err', text: res.message });
       await loadConfig();
@@ -295,7 +305,12 @@ export const SmtpSettings: React.FC<SmtpSettingsProps> = ({ adminEmail }) => {
                 min={1}
                 max={65535}
                 value={port}
-                onChange={(e) => setPort(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setPort(val);
+                  if (val === '465') setSecurity('ssl');
+                  else if (val === '587' || val === '2525') setSecurity('starttls');
+                }}
                 placeholder="587"
                 className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
               />
@@ -308,7 +323,15 @@ export const SmtpSettings: React.FC<SmtpSettingsProps> = ({ adminEmail }) => {
               <select
                 id="smtp-security"
                 value={security}
-                onChange={(e) => setSecurity(e.target.value as SmtpSecurityMode)}
+                onChange={(e) => {
+                  const next = e.target.value as SmtpSecurityMode;
+                  setSecurity(next);
+                  if (next === 'ssl' && (port === '587' || port === '25' || port === '2525')) {
+                    setPort('465');
+                  } else if (next === 'starttls' && port === '465') {
+                    setPort('587');
+                  }
+                }}
                 className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
               >
                 <option value="starttls">STARTTLS</option>
@@ -317,6 +340,12 @@ export const SmtpSettings: React.FC<SmtpSettingsProps> = ({ adminEmail }) => {
               </select>
             </div>
           </div>
+
+          {port === '25' && (
+            <p className="text-xs text-amber-700 dark:text-amber-400">
+              Port 25 is blocked on most cloud servers and causes connection timeouts. Use port <span className="font-mono font-semibold">587</span> (STARTTLS) or <span className="font-mono font-semibold">465</span> (SSL/TLS).
+            </p>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>

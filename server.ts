@@ -20,6 +20,7 @@ import {
 import {
   getEligibleEmailUsers,
   isValidEmail,
+  normalizeSecurityForPort,
   notifyAlertTriggered,
   notifyNewRecommendation,
   notifyRecommendationTriggered,
@@ -3675,9 +3676,9 @@ async function startServer() {
     cfg.port = rawPort;
 
     const secInput = String(req.body?.security ?? cfg.security).toLowerCase();
-    const security: SmtpSecurityMode =
+    const rawSecurity: SmtpSecurityMode =
       secInput === 'ssl' ? 'ssl' : secInput === 'none' ? 'none' : 'starttls';
-    cfg.security = security;
+    cfg.security = normalizeSecurityForPort(rawPort, rawSecurity);
 
     if (typeof req.body?.username === 'string') {
       cfg.username = stripHeaderBreaks(req.body.username);
@@ -3731,10 +3732,55 @@ async function startServer() {
 
   app.post('/api/admin/smtp/test', requireAdmin, async (req: AuthenticatedRequest, res) => {
     const store = readStore();
+    const saved = store.smtpConfig;
     const recipient = stripHeaderBreaks(
       String(req.body?.recipient || req.authUser?.email || '')
     );
-    const result = await sendTestSmtpEmail(store.smtpConfig, recipient);
+    const portCandidate =
+      req.body?.port !== undefined && req.body?.port !== ''
+        ? Number(req.body.port)
+        : saved.port;
+    const secInput = String(req.body?.security ?? saved.security).toLowerCase();
+    const rawSecurity: SmtpSecurityMode =
+      secInput === 'ssl' ? 'ssl' : secInput === 'none' ? 'none' : 'starttls';
+    const overrideHost =
+      typeof req.body?.host === 'string' && req.body.host.trim()
+        ? req.body.host.trim()
+        : saved.host;
+    const overrideUser =
+      typeof req.body?.username === 'string'
+        ? stripHeaderBreaks(req.body.username)
+        : saved.username;
+    const overridePass =
+      typeof req.body?.password === 'string' && req.body.password.trim()
+        ? req.body.password.trim()
+        : saved.password;
+    const overrideFromName =
+      typeof req.body?.fromName === 'string' && req.body.fromName.trim()
+        ? stripHeaderBreaks(req.body.fromName).slice(0, 80)
+        : saved.fromName;
+    const overrideFromEmail =
+      typeof req.body?.fromEmail === 'string' && req.body.fromEmail.trim()
+        ? stripHeaderBreaks(req.body.fromEmail)
+        : saved.fromEmail;
+    const overrideReplyTo =
+      typeof req.body?.replyTo === 'string'
+        ? stripHeaderBreaks(req.body.replyTo)
+        : saved.replyTo;
+
+    const testConfig = {
+      ...saved,
+      host: overrideHost,
+      port: portCandidate,
+      security: normalizeSecurityForPort(portCandidate, rawSecurity),
+      username: overrideUser,
+      password: overridePass,
+      fromName: overrideFromName,
+      fromEmail: overrideFromEmail,
+      replyTo: overrideReplyTo,
+    };
+
+    const result = await sendTestSmtpEmail(testConfig, recipient);
     res.status(result.ok ? 200 : 400).json(result);
   });
 
