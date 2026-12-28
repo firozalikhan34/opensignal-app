@@ -3,12 +3,17 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   Calculator,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Info,
+  Loader2,
   Minus,
   Plus,
+  Wallet,
+  XCircle,
 } from 'lucide-react';
+import { apiRequest } from '../lib/api';
 import {
   estimateFnoCharges,
   getFnoMeta,
@@ -23,6 +28,8 @@ interface FnoCalculatorProps {
   /** Standalone mode allowing selection from all 32 F&O indices & stocks */
   quotes?: IndexMarketQuote[];
   vixRegime?: VixRegime;
+  /** Optional navigation callback to jump to the Paper Trade tab after adding */
+  onOpenPaperTradeTab?: () => void;
 }
 
 function fmtInr(val: number, decimals = 0): string {
@@ -41,6 +48,7 @@ export const FnoCalculator: React.FC<FnoCalculatorProps> = ({
   signal,
   quotes = [],
   vixRegime,
+  onOpenPaperTradeTab,
 }) => {
   const isStandalone = !signal;
   const defaultSymbol =
@@ -61,6 +69,13 @@ export const FnoCalculator: React.FC<FnoCalculatorProps> = ({
   const [t1Override, setT1Override] = useState<string>('');
   const [t2Override, setT2Override] = useState<string>('');
   const [slOverride, setSlOverride] = useState<string>('');
+
+  const [paperTarget, setPaperTarget] = useState<'TARGET_1' | 'TARGET_2'>('TARGET_1');
+  const [addingPaper, setAddingPaper] = useState(false);
+  const [paperFeedback, setPaperFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
 
   const selectedQuote = useMemo(
     () => quotes.find((q) => q.symbol === selectedSymbol) || quotes[0] || null,
@@ -85,6 +100,7 @@ export const FnoCalculator: React.FC<FnoCalculatorProps> = ({
     setT2Override((dir === 'BUY' ? spot * 1.022 : spot * 0.978).toFixed(2));
     setSlOverride((dir === 'BUY' ? spot * 0.992 : spot * 1.008).toFixed(2));
     setCustomPremium('');
+    setPaperFeedback(null);
   }, [isStandalone, selectedQuote?.symbol, manualDir]);
 
   const activeSymbol = signal ? signal.symbol : selectedQuote?.symbol || 'NIFTY50';
@@ -205,6 +221,76 @@ export const FnoCalculator: React.FC<FnoCalculatorProps> = ({
   const roiT1 = marginRequired > 0 ? (netT1 / marginRequired) * 100 : 0;
   const roiT2 = marginRequired > 0 ? (netT2 / marginRequired) * 100 : 0;
   const roiSl = marginRequired > 0 ? (netSl / marginRequired) * 100 : 0;
+
+  const orderLabel =
+    mode === 'OPTIONS' ? activeStrike.contractLabel : `${activeSymbol} FUT`;
+  const orderEntry = mode === 'OPTIONS' ? optionEntryPremium : entryPrice;
+  const orderT1 = mode === 'OPTIONS' ? sellAtT1 : target1;
+  const orderT2 = mode === 'OPTIONS' ? sellAtT2 : target2;
+  const orderSl = mode === 'OPTIONS' ? sellAtSl : stopLoss;
+  const chosenTarget = paperTarget === 'TARGET_2' ? orderT2 : orderT1;
+
+  const handleAddToPaperTrade = async () => {
+    setAddingPaper(true);
+    setPaperFeedback(null);
+    try {
+      const payload =
+        mode === 'OPTIONS'
+          ? {
+              symbol: activeSymbol,
+              underlyingSymbol: activeSymbol,
+              segment: 'INDEX',
+              instrumentType: 'OPTION',
+              optionStrike: activeStrike.strike,
+              optionType: strikeMatrix.optionType,
+              optionDelta: activeStrike.delta,
+              direction: 'BUY',
+              qty,
+              entryMode: 'LIVE',
+              entryPrice: Number(optionEntryPremium.toFixed(2)),
+              targetMode: paperTarget,
+              targetPrice1: Number(sellAtT1.toFixed(2)),
+              targetPrice2: Number(sellAtT2.toFixed(2)),
+              stopLoss: Number(sellAtSl.toFixed(2)),
+            }
+          : {
+              symbol: activeSymbol,
+              segment: 'INDEX',
+              instrumentType: 'FUTURES',
+              marginPct: meta.marginPct,
+              direction,
+              qty,
+              entryMode: isStandalone ? 'LIVE' : 'SIGNAL_ENTRY',
+              entryPrice: Number(entryPrice.toFixed(2)),
+              targetMode: paperTarget,
+              targetPrice1: Number(target1.toFixed(2)),
+              targetPrice2: Number(target2.toFixed(2)),
+              stopLoss: Number(stopLoss.toFixed(2)),
+            };
+
+      const res = await apiRequest<{ trade: { symbol: string; qty: number; investedAmount: number } }>(
+        '/api/paper-trading/orders',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }
+      );
+
+      setPaperFeedback({
+        type: 'ok',
+        text: `Added ${res.trade.symbol} (${res.trade.qty.toLocaleString('en-IN')} qty · ₹${Math.round(
+          res.trade.investedAmount
+        ).toLocaleString('en-IN')} ${mode === 'OPTIONS' ? 'premium' : 'margin'}) to Paper Trade.`,
+      });
+    } catch (err) {
+      setPaperFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to add trade to Paper Trade',
+      });
+    } finally {
+      setAddingPaper(false);
+    }
+  };
 
   return (
     <div
@@ -653,6 +739,97 @@ export const FnoCalculator: React.FC<FnoCalculatorProps> = ({
           </div>
         </div>
       )}
+
+      {/* Add to Paper Trade Action Bar */}
+      <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+          <div className="space-y-0.5 min-w-0">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
+                {orderLabel}
+              </span>
+              <span
+                className={`font-mono font-semibold ${
+                  mode === 'OPTIONS' || direction === 'BUY'
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-red-600 dark:text-red-400'
+                }`}
+              >
+                {mode === 'OPTIONS' ? 'BUY' : direction} · {lots}L ({qty.toLocaleString('en-IN')} qty)
+              </span>
+            </div>
+            <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+              Entry ₹{orderEntry.toFixed(2)} · {paperTarget === 'TARGET_2' ? 'T2' : 'T1'} ₹
+              {chosenTarget.toFixed(2)} · SL ₹{orderSl.toFixed(2)} ·{' '}
+              {mode === 'OPTIONS' ? 'Capital' : 'Est. Margin'} {fmtInr(marginRequired, 0)}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="inline-flex items-center p-0.5 bg-slate-200/70 dark:bg-slate-800 rounded-lg text-[11px] font-mono font-semibold">
+              {([
+                { key: 'TARGET_1', label: 'Target 1' },
+                { key: 'TARGET_2', label: 'Target 2' },
+              ] as const).map((t) => (
+                <button
+                  key={t.key}
+                  type="button"
+                  onClick={() => setPaperTarget(t.key)}
+                  className={`px-2.5 py-1.5 rounded-md cursor-pointer transition-colors ${
+                    paperTarget === t.key
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleAddToPaperTrade()}
+              disabled={addingPaper}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {addingPaper ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Wallet className="w-3.5 h-3.5" />
+              )}
+              <span>{addingPaper ? 'Adding...' : 'Add to Paper Trade'}</span>
+            </button>
+          </div>
+        </div>
+
+        {paperFeedback && (
+          <div
+            className={`px-3.5 py-2.5 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+              paperFeedback.type === 'ok'
+                ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800/80 text-emerald-900 dark:text-emerald-200'
+                : 'bg-red-50 dark:bg-red-950/60 border-red-200 dark:border-red-800/80 text-red-900 dark:text-red-200'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {paperFeedback.type === 'ok' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              ) : (
+                <XCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+              )}
+              <span>{paperFeedback.text}</span>
+            </div>
+            {paperFeedback.type === 'ok' && onOpenPaperTradeTab && (
+              <button
+                type="button"
+                onClick={onOpenPaperTradeTab}
+                className="font-semibold text-emerald-800 dark:text-emerald-300 underline underline-offset-2 cursor-pointer whitespace-nowrap"
+              >
+                Open Paper Trade →
+              </button>
+            )}
+          </div>
+        )}
+      </div>
 
       <p className="flex items-start gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
         <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />

@@ -252,6 +252,13 @@ export interface PaperTradeRecord {
   openedAtIST: string;
   closedAt: string | null;
   closedAtIST: string | null;
+  instrumentType?: 'EQUITY' | 'FUTURES' | 'OPTION';
+  underlyingSymbol?: string;
+  optionStrike?: number;
+  optionType?: 'CE' | 'PE';
+  optionDelta?: number;
+  underlyingEntryPrice?: number;
+  marginPct?: number;
 }
 
 export interface StoreData {

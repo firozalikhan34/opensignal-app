@@ -505,6 +505,13 @@ export interface PaperTradeItem {
   unrealizedPnlPct: number;
   investedValue: number;
   currentValue: number;
+  instrumentType?: 'EQUITY' | 'FUTURES' | 'OPTION';
+  underlyingSymbol?: string;
+  optionStrike?: number;
+  optionType?: 'CE' | 'PE';
+  optionDelta?: number;
+  underlyingEntryPrice?: number;
+  marginPct?: number;
 }
 
 export interface PaperPortfolioPayload {

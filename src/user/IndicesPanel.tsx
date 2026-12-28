@@ -35,6 +35,7 @@ interface IndicesPanelProps {
   liveIndices?: IndexQuote[];
   onCreateAlert: (symbol: string) => void;
   onPaperTrade?: (symbol: string) => void;
+  onOpenPaperTradeTab?: () => void;
   onQuotesLoaded?: (quotes: IndexMarketQuote[]) => void;
 }
 
@@ -60,6 +61,7 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
   liveIndices,
   onCreateAlert,
   onPaperTrade,
+  onOpenPaperTradeTab,
   onQuotesLoaded,
 }) => {
   const { theme } = useTheme();
@@ -772,7 +774,11 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
               </div>
 
               {mergedQuotes.length > 0 && (
-                <FnoCalculator quotes={mergedQuotes} vixRegime={data.vixRegime} />
+                <FnoCalculator
+                  quotes={mergedQuotes}
+                  vixRegime={data.vixRegime}
+                  onOpenPaperTradeTab={onOpenPaperTradeTab}
+                />
               )}
             </div>
           ) : (
@@ -1213,7 +1219,11 @@ export const IndicesPanel: React.FC<IndicesPanelProps> = ({
                   </div>
 
                   <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
-                    <FnoCalculator signal={activeSignal} vixRegime={data.vixRegime} />
+                    <FnoCalculator
+                      signal={activeSignal}
+                      vixRegime={data.vixRegime}
+                      onOpenPaperTradeTab={onOpenPaperTradeTab}
+                    />
                   </div>
                 </div>
               )}

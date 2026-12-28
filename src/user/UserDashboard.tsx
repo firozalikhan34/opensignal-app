@@ -1916,6 +1916,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                 liveIndices={data.indices}
                 onCreateAlert={openAlertSetupFor}
                 onPaperTrade={(sym) => openPaperTradeFor(sym, 'INDEX')}
+                onOpenPaperTradeTab={() => setActiveTab('paper')}
                 onQuotesLoaded={setIndexQuotes}
               />
             )}

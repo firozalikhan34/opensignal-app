@@ -1979,18 +1979,43 @@ async function ensurePaperMarketCaches(): Promise<Map<string, PaperMarketLookupI
 
 const DEFAULT_PAPER_CAPITAL = 1000000; // ₹10,00,000 virtual capital
 
+function resolvePaperTradeLivePrice(
+  trade: PaperTradeRecord,
+  livePriceMap: Map<string, PaperMarketLookupItem>
+): number | null {
+  if (
+    trade.instrumentType === 'OPTION' &&
+    trade.underlyingSymbol &&
+    typeof trade.underlyingEntryPrice === 'number' &&
+    trade.underlyingEntryPrice > 0
+  ) {
+    const underlyingLtp = livePriceMap.get(trade.underlyingSymbol)?.ltp;
+    if (!underlyingLtp || underlyingLtp <= 0) return null;
+    const delta = Math.max(0.05, Math.min(1, Number(trade.optionDelta || 0.5)));
+    const spotMove =
+      trade.optionType === 'PE'
+        ? trade.underlyingEntryPrice - underlyingLtp
+        : underlyingLtp - trade.underlyingEntryPrice;
+    return Math.max(0.05, Number((trade.entryPrice + spotMove * delta).toFixed(2)));
+  }
+  const directLtp = livePriceMap.get(trade.symbol)?.ltp;
+  if (!directLtp || directLtp <= 0) return null;
+  return directLtp;
+}
+
 function computeTradePnl(
   direction: 'BUY' | 'SELL',
   entryPrice: number,
   exitOrLtp: number,
-  qty: number
+  qty: number,
+  capitalBase?: number
 ): { pnl: number; pnlPct: number } {
   const raw =
     direction === 'BUY'
       ? (exitOrLtp - entryPrice) * qty
       : (entryPrice - exitOrLtp) * qty;
   const pnl = Number(raw.toFixed(2));
-  const invested = Math.max(entryPrice * qty, 0.01);
+  const invested = Math.max(capitalBase ?? entryPrice * qty, 0.01);
   const pnlPct = Number(((pnl / invested) * 100).toFixed(2));
   return { pnl, pnlPct };
 }
@@ -1999,15 +2024,33 @@ function decoratePaperTrade(
   trade: PaperTradeRecord,
   livePriceMap: Map<string, PaperMarketLookupItem>
 ) {
-  const liveLtp = livePriceMap.get(trade.symbol)?.ltp || trade.exitPrice || trade.entryPrice;
+  const resolvedLtp = resolvePaperTradeLivePrice(trade, livePriceMap);
+  const liveLtp = resolvedLtp || trade.exitPrice || trade.entryPrice;
   const evalPrice = trade.status === 'OPEN' ? liveLtp : trade.exitPrice ?? liveLtp;
-  const { pnl, pnlPct } = computeTradePnl(trade.direction, trade.entryPrice, evalPrice, trade.qty);
   const investedAmount = trade.investedAmount ?? Number((trade.entryPrice * trade.qty).toFixed(2));
+  const { pnl, pnlPct } = computeTradePnl(
+    trade.direction,
+    trade.entryPrice,
+    evalPrice,
+    trade.qty,
+    investedAmount
+  );
   const exitValue =
     trade.status === 'OPEN'
       ? null
-      : trade.exitValue ?? Number(((trade.exitPrice ?? evalPrice) * trade.qty).toFixed(2));
-  const currentValue = Number((evalPrice * trade.qty).toFixed(2));
+      : trade.exitValue ??
+        Number(
+          (trade.instrumentType === 'FUTURES'
+            ? investedAmount + pnl
+            : (trade.exitPrice ?? evalPrice) * trade.qty
+          ).toFixed(2)
+        );
+  const currentValue = Number(
+    (trade.instrumentType === 'FUTURES'
+      ? investedAmount + pnl
+      : evalPrice * trade.qty
+    ).toFixed(2)
+  );
 
   return {
     ...trade,
@@ -2043,9 +2086,8 @@ function buildPaperPortfolioForUser(
 
   for (const trade of store.paperTrades) {
     if (trade.userId !== userId || trade.status !== 'OPEN') continue;
-    const liveItem = livePriceMap.get(trade.symbol);
-    if (!liveItem || liveItem.ltp <= 0) continue;
-    const ltp = liveItem.ltp;
+    const ltp = resolvePaperTradeLivePrice(trade, livePriceMap);
+    if (!ltp || ltp <= 0) continue;
 
     const wasTargetCrossedAtOpen =
       trade.direction === 'BUY'
@@ -2065,18 +2107,25 @@ function buildPaperPortfolioForUser(
 
       if (targetHit || slHit) {
         const nowIso = new Date().toISOString();
+        const investedAmount =
+          trade.investedAmount ?? Number((trade.entryPrice * trade.qty).toFixed(2));
         const { pnl, pnlPct } = computeTradePnl(
           trade.direction,
           trade.entryPrice,
           ltp,
-          trade.qty
+          trade.qty,
+          investedAmount
         );
         const exitPrice = Number(ltp.toFixed(2));
         trade.status = targetHit ? 'TARGET_HIT' : 'SL_HIT';
         trade.exitPrice = exitPrice;
-        trade.investedAmount =
-          trade.investedAmount ?? Number((trade.entryPrice * trade.qty).toFixed(2));
-        trade.exitValue = Number((exitPrice * trade.qty).toFixed(2));
+        trade.investedAmount = investedAmount;
+        trade.exitValue = Number(
+          (trade.instrumentType === 'FUTURES'
+            ? investedAmount + pnl
+            : exitPrice * trade.qty
+          ).toFixed(2)
+        );
         trade.realizedPnl = pnl;
         trade.realizedPnlPct = pnlPct;
         trade.closedAt = nowIso;
@@ -3035,10 +3084,40 @@ async function startServer() {
         return;
       }
 
+      const instrumentType: 'EQUITY' | 'FUTURES' | 'OPTION' =
+        req.body?.instrumentType === 'OPTION'
+          ? 'OPTION'
+          : req.body?.instrumentType === 'FUTURES'
+          ? 'FUTURES'
+          : 'EQUITY';
+      const underlyingSymbol =
+        typeof req.body?.underlyingSymbol === 'string' && req.body.underlyingSymbol.trim()
+          ? req.body.underlyingSymbol.trim().toUpperCase()
+          : symbol;
+      const optionType: 'CE' | 'PE' | undefined =
+        instrumentType === 'OPTION'
+          ? req.body?.optionType === 'PE'
+            ? 'PE'
+            : 'CE'
+          : undefined;
+      const optionStrike =
+        instrumentType === 'OPTION' && Number(req.body?.optionStrike) > 0
+          ? Number(req.body.optionStrike)
+          : undefined;
+      const optionDelta =
+        instrumentType === 'OPTION'
+          ? Math.max(0.05, Math.min(1, Number(req.body?.optionDelta) || 0.5))
+          : undefined;
+      const marginPct =
+        instrumentType === 'FUTURES'
+          ? Math.max(5, Math.min(100, Number(req.body?.marginPct) || 15))
+          : undefined;
+
+      const lookupSymbol = instrumentType === 'OPTION' ? underlyingSymbol : symbol;
       const livePriceMap = await ensurePaperMarketCaches();
-      const instrument = livePriceMap.get(symbol);
+      const instrument = livePriceMap.get(lookupSymbol);
       if (!instrument || instrument.ltp <= 0) {
-        res.status(404).json({ error: `Live market quote unavailable for ${symbol}` });
+        res.status(404).json({ error: `Live market quote unavailable for ${lookupSymbol}` });
         return;
       }
 
@@ -3047,9 +3126,16 @@ async function startServer() {
       const signalRef = instrument.signal;
 
       const entryPrice =
-        entryMode === 'SIGNAL_ENTRY' && signalRef && signalRef.entryPrice > 0
+        instrumentType === 'OPTION' && Number(req.body?.entryPrice) > 0
+          ? Number(Number(req.body.entryPrice).toFixed(2))
+          : entryMode === 'SIGNAL_ENTRY' && Number(req.body?.entryPrice) > 0
+          ? Number(Number(req.body.entryPrice).toFixed(2))
+          : entryMode === 'SIGNAL_ENTRY' && signalRef && signalRef.entryPrice > 0
           ? Number(signalRef.entryPrice.toFixed(2))
           : Number(instrument.ltp.toFixed(2));
+
+      const effectiveDirection: 'BUY' | 'SELL' =
+        instrumentType === 'OPTION' ? 'BUY' : direction;
 
       const qty =
         Number.isFinite(qtyRaw) && qtyRaw >= 1
@@ -3064,17 +3150,21 @@ async function startServer() {
       }
 
       const defaultT1 =
-        signalRef && signalRef.direction === direction && signalRef.targetPrice1 > 0
+        Number(req.body?.targetPrice1) > 0
+          ? Number(Number(req.body.targetPrice1).toFixed(2))
+          : signalRef && signalRef.direction === effectiveDirection && signalRef.targetPrice1 > 0
           ? signalRef.targetPrice1
-          : Number((direction === 'BUY' ? entryPrice * 1.015 : entryPrice * 0.985).toFixed(2));
+          : Number((effectiveDirection === 'BUY' ? entryPrice * 1.015 : entryPrice * 0.985).toFixed(2));
       const defaultT2 =
-        signalRef && signalRef.direction === direction && signalRef.targetPrice2 > 0
+        Number(req.body?.targetPrice2) > 0
+          ? Number(Number(req.body.targetPrice2).toFixed(2))
+          : signalRef && signalRef.direction === effectiveDirection && signalRef.targetPrice2 > 0
           ? signalRef.targetPrice2
-          : Number((direction === 'BUY' ? entryPrice * 1.025 : entryPrice * 0.975).toFixed(2));
+          : Number((effectiveDirection === 'BUY' ? entryPrice * 1.025 : entryPrice * 0.975).toFixed(2));
       const defaultSl =
-        signalRef && signalRef.direction === direction && signalRef.stopLoss > 0
+        signalRef && signalRef.direction === effectiveDirection && signalRef.stopLoss > 0
           ? signalRef.stopLoss
-          : Number((direction === 'BUY' ? entryPrice * 0.99 : entryPrice * 1.01).toFixed(2));
+          : Number((effectiveDirection === 'BUY' ? entryPrice * 0.99 : entryPrice * 1.01).toFixed(2));
 
       const targetPrice =
         targetMode === 'TARGET_2'
@@ -3088,7 +3178,7 @@ async function startServer() {
           ? Number(Number(req.body.stopLoss).toFixed(2))
           : defaultSl;
 
-      if (direction === 'BUY') {
+      if (effectiveDirection === 'BUY') {
         if (targetPrice <= entryPrice) {
           res.status(400).json({
             error: `For BUY trades, Target (₹${targetPrice}) must be above Entry (₹${entryPrice})`,
@@ -3116,9 +3206,17 @@ async function startServer() {
         }
       }
 
-      const investedAmount = Number((entryPrice * qty).toFixed(2));
+      const investedAmount =
+        instrumentType === 'FUTURES' && marginPct
+          ? Number((entryPrice * qty * (marginPct / 100)).toFixed(2))
+          : Number((entryPrice * qty).toFixed(2));
+
       if (investedAmount > preCheck.account.availableBalance) {
-        const maxQty = Math.floor(preCheck.account.availableBalance / Math.max(entryPrice, 0.01));
+        const unitCost =
+          instrumentType === 'FUTURES' && marginPct
+            ? entryPrice * (marginPct / 100)
+            : entryPrice;
+        const maxQty = Math.floor(preCheck.account.availableBalance / Math.max(unitCost, 0.01));
         res.status(400).json({
           error: `Insufficient virtual balance (need ₹${investedAmount.toLocaleString('en-IN')}, available ₹${preCheck.account.availableBalance.toLocaleString('en-IN')}). Max qty: ${maxQty}.`,
         });
@@ -3126,26 +3224,39 @@ async function startServer() {
       }
 
       const segment: PaperTradeSegment =
-        req.body?.segment === 'INDEX' || instrument.segment === 'INDEX'
+        req.body?.segment === 'INDEX' || instrument.segment === 'INDEX' || instrumentType !== 'EQUITY'
           ? 'INDEX'
           : req.body?.segment === 'COMMODITY' || instrument.segment === 'COMMODITY'
           ? 'COMMODITY'
           : 'STOCK';
+
+      const displaySymbol =
+        instrumentType === 'OPTION' && optionStrike && optionType
+          ? `${underlyingSymbol} ${optionStrike} ${optionType}`
+          : instrumentType === 'FUTURES'
+          ? `${instrument.symbol} FUT`
+          : instrument.symbol;
+      const displayName =
+        instrumentType === 'OPTION' && optionStrike && optionType
+          ? `${instrument.name} (${optionStrike} ${optionType})`
+          : instrumentType === 'FUTURES'
+          ? `${instrument.name} (Futures · ${marginPct}% Margin)`
+          : instrument.name;
 
       const nowIso = new Date().toISOString();
       const record: PaperTradeRecord = {
         id: `pt_${crypto.randomBytes(5).toString('hex')}`,
         userId: req.authUser!.id,
         segment,
-        symbol: instrument.symbol,
-        name: instrument.name,
-        direction,
+        symbol: displaySymbol,
+        name: displayName,
+        direction: effectiveDirection,
         qty,
-        entryMode,
+        entryMode: instrumentType === 'OPTION' ? 'LIVE' : entryMode,
         entryPrice,
         investedAmount,
         exitValue: null,
-        openedLtp: Number(instrument.ltp.toFixed(2)),
+        openedLtp: instrumentType === 'OPTION' ? entryPrice : Number(instrument.ltp.toFixed(2)),
         targetMode,
         targetPrice,
         targetPrice1: Number(defaultT1.toFixed(2)),
@@ -3161,6 +3272,14 @@ async function startServer() {
         openedAtIST: formatShortTimeIST(nowIso),
         closedAt: null,
         closedAtIST: null,
+        instrumentType,
+        underlyingSymbol: instrumentType === 'OPTION' ? underlyingSymbol : undefined,
+        optionStrike,
+        optionType,
+        optionDelta,
+        underlyingEntryPrice:
+          instrumentType === 'OPTION' ? Number(instrument.ltp.toFixed(2)) : undefined,
+        marginPct,
       };
 
       const store = readStore();
@@ -3203,21 +3322,28 @@ async function startServer() {
         return;
       }
 
-      const liveLtp = livePriceMap.get(trade.symbol)?.ltp || trade.entryPrice;
+      const liveLtp = resolvePaperTradeLivePrice(trade, livePriceMap) || trade.entryPrice;
       const exitPrice = Number(liveLtp.toFixed(2));
+      const investedAmount =
+        trade.investedAmount ?? Number((trade.entryPrice * trade.qty).toFixed(2));
       const { pnl, pnlPct } = computeTradePnl(
         trade.direction,
         trade.entryPrice,
         exitPrice,
-        trade.qty
+        trade.qty,
+        investedAmount
       );
       const nowIso = new Date().toISOString();
 
       trade.status = 'CLOSED_MANUAL';
       trade.exitPrice = exitPrice;
-      trade.investedAmount =
-        trade.investedAmount ?? Number((trade.entryPrice * trade.qty).toFixed(2));
-      trade.exitValue = Number((exitPrice * trade.qty).toFixed(2));
+      trade.investedAmount = investedAmount;
+      trade.exitValue = Number(
+        (trade.instrumentType === 'FUTURES'
+          ? investedAmount + pnl
+          : exitPrice * trade.qty
+        ).toFixed(2)
+      );
       trade.realizedPnl = pnl;
       trade.realizedPnlPct = pnlPct;
       trade.closedAt = nowIso;
