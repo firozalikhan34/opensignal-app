@@ -719,7 +719,7 @@ async function getFreshMarketAnalysis(force = false, includeNews = false): Promi
       return cachedMarket;
     }
   }
-  if (marketInFlight && !includeNews) {
+  if (!force && marketInFlight) {
     return marketInFlight;
   }
 
@@ -762,14 +762,14 @@ async function getFreshMarketAnalysis(force = false, includeNews = false): Promi
     return result;
   })();
 
-  if (!includeNews) {
+  if (!force) {
     marketInFlight = exec;
   }
 
   try {
     return await exec;
   } finally {
-    if (!includeNews) {
+    if (!force) {
       marketInFlight = null;
     }
   }
@@ -850,13 +850,22 @@ function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
     };
   }
 
-  // Fallback when AI Committee has not completed or key is unavailable: surface ONLY 6/6 perfect quant setups (no thin-margin or incomplete bulk signals)
+  // Fallback when AI Committee has not completed or key is unavailable: surface selective ≥5/6 quant setups (or top 2 from the Stage-1 shortlist)
   const lockedTodaySyms = new Set(
     getLockedSignalsForScope('intraday_aplus').map((x) => x.symbol)
   );
-  const eliteQuantOnly = shortlist.filter(
-    (s) => Number(s.gatesPassed || 0) >= 6 || lockedTodaySyms.has(s.symbol)
+  let eliteQuantOnly = shortlist.filter(
+    (s) => Number(s.gatesPassed || 0) >= 5 || lockedTodaySyms.has(s.symbol)
   );
+  if (eliteQuantOnly.length === 0 && shortlist.length > 0) {
+    eliteQuantOnly = [...shortlist]
+      .sort(
+        (a, b) =>
+          Number(b.gatesPassed || 0) - Number(a.gatesPassed || 0) ||
+          Number(b.score || 0) - Number(a.score || 0)
+      )
+      .slice(0, 2);
+  }
   const eliteSymSet = new Set(eliteQuantOnly.map((s) => s.symbol));
   const quantOnlyNotes: QuantRejectionOutput[] = shortlist
     .filter((s) => !eliteSymSet.has(s.symbol))
@@ -873,7 +882,7 @@ function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
         (s.qualityGates || [])
           .filter((g) => !g.passed)
           .map((g) => `${g.label} (${g.detail})`)
-          .join(' · ') || 'Held for AI Committee confirmation (below 6/6 quant perfection)',
+          .join(' · ') || 'Held for AI Committee confirmation',
     }));
 
   const quantCandidates = eliteQuantOnly.map((s) => ({
@@ -885,12 +894,12 @@ function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
     : lockAndHydrateSignals('intraday_aplus', quantCandidates);
 
   const verdict = researchInFlight
-    ? 'AI Trade Committee is reviewing the Stage-1 high-earning shortlist...'
+    ? 'AI Trade Committee is reviewing the Stage-1 high-conviction shortlist...'
     : finalSignals.length > 0
-    ? `${finalSignals.length} setup${
+    ? `${finalSignals.length} top-ranked setup${
         finalSignals.length === 1 ? '' : 's'
-      } passed all 6/6 high-earning quantitative gates (AI Committee review pending/unavailable).`
-    : '0 setups passed all 6/6 high-earning quantitative gates today — stand aside.';
+      } cleared balanced quantitative screening (AI Committee review pending/unavailable).`
+    : '0 setups qualified across quantitative screening today — stand aside.';
 
   return {
     intradaySignals: finalSignals,
@@ -997,9 +1006,18 @@ function buildDeskFilteredView(
   const lockedDeskSyms = new Set(
     getLockedSignalsForScope(scope).map((x) => x.symbol)
   );
-  const eliteDeskOnly = shortlist.filter(
-    (s) => Number(s.gatesPassed || 0) >= 6 || lockedDeskSyms.has(s.symbol)
+  let eliteDeskOnly = shortlist.filter(
+    (s) => Number(s.gatesPassed || 0) >= 5 || lockedDeskSyms.has(s.symbol)
   );
+  if (eliteDeskOnly.length === 0 && shortlist.length > 0) {
+    eliteDeskOnly = [...shortlist]
+      .sort(
+        (a, b) =>
+          Number(b.gatesPassed || 0) - Number(a.gatesPassed || 0) ||
+          Number(b.score || 0) - Number(a.score || 0)
+      )
+      .slice(0, 2);
+  }
   const eliteDeskSet = new Set(eliteDeskOnly.map((s) => s.symbol));
   const deskHoldNotes: QuantRejectionOutput[] = shortlist
     .filter((s) => !eliteDeskSet.has(s.symbol))
@@ -1016,7 +1034,7 @@ function buildDeskFilteredView(
         (s.qualityGates || [])
           .filter((g) => !g.passed)
           .map((g) => `${g.label} (${g.detail})`)
-          .join(' · ') || 'Held for AI Committee confirmation (below 6/6 quant perfection)',
+          .join(' · ') || 'Held for AI Committee confirmation',
     }));
 
   const quantCandidates = eliteDeskOnly.map((s) => ({
@@ -1030,10 +1048,10 @@ function buildDeskFilteredView(
   const verdict = inFlight
     ? `AI Trade Committee is reviewing Stage-1 ${deskLabel} candidates...`
     : finalSignals.length > 0
-    ? `${finalSignals.length} ${deskLabel} setup${
+    ? `${finalSignals.length} top-ranked ${deskLabel} setup${
         finalSignals.length === 1 ? '' : 's'
-      } passed all 6/6 high-earning quantitative gates (AI Committee review pending/unavailable).`
-    : `0 ${deskLabel} setups passed all 6/6 high-earning quantitative gates today — stand aside.`;
+      } cleared balanced quantitative screening (AI Committee review pending/unavailable).`
+    : `0 ${deskLabel} setups qualified across quantitative screening today — stand aside.`;
 
   return {
     signals: finalSignals,
@@ -2278,13 +2296,16 @@ async function startServer() {
   // Market & Signal Dashboard routes
   app.get('/api/market/dashboard', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const [market] = await Promise.all([
-        getFreshMarketAnalysis(false, cachedNews.length === 0),
-        cachedIndices ? Promise.resolve(cachedIndices) : getFreshIndicesAnalysis(false).catch(() => null),
-        cachedMsc ? Promise.resolve(cachedMsc) : getFreshMscAnalysis(false).catch(() => null),
-      ]);
+      // Serve the Stocks dashboard immediately without blocking on Indices, Commodities, or Gemini AI.
+      const market = await getFreshMarketAnalysis(false, cachedNews.length === 0);
+      if (!cachedIndices && !indicesInFlight) {
+        void getFreshIndicesAnalysis(false).catch(() => undefined);
+      }
+      if (!cachedMsc && !mscInFlight) {
+        void getFreshMscAnalysis(false).catch(() => undefined);
+      }
       if (!cachedBrief && !researchInFlight && Date.now() >= geminiCooldownUntil) {
-        await runBackgroundResearchPipeline(false, false);
+        void runBackgroundResearchPipeline(false, false);
       }
       const filtered = buildQualityFilteredMarketView(market);
       const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, market.quotes);

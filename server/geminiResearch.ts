@@ -87,6 +87,24 @@ function getAiClient(): GoogleGenAI | null {
   });
 }
 
+function withGeminiTimeout<T>(promise: Promise<T>, ms = 30000): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Gemini request timed out after ${Math.round(ms / 1000)}s`));
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 function formatGeminiError(err: unknown): { message: string; isRateLimited: boolean } {
   const raw = err instanceof Error ? err.message : String(err);
   if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED') || raw.includes('quota')) {
@@ -184,14 +202,14 @@ export async function generateMorningResearch(
     .join('\n');
 
   const prompt = `You are the Chief Investment Risk Committee for an institutional Indian equity desk.
-Your mandate is QUALITY OVER QUANTITY — no bulk noise, NO thin 1% or 1–2 point scalps, and NO fixed minimum or maximum trade count. Decide purely on high-earning target potential (>= 2.0% T1 / >= 3.4% T2 backed by Daily ATR expansion), technical alignment, market regime, VIX, options walls, backtest edge, and news/event risks how many setups (0, 1, 2, 4, or more) genuinely qualify today.
+Your mandate is QUALITY OVER QUANTITY — no bulk noise and NO thin 1–2 point scalps. However, traders rely on at least 1–2 actionable, highest-conviction setups per active session when the Stage-1 shortlist contains viable candidates. Decide based on target expansion, technical alignment, market regime, VIX, options walls, backtest edge, and news/event risks which setups deserve approval.
 
 Rules for your AI Rejection Committee review:
-1. Review every candidate in the Stage-1 Quantitative Shortlist below. Approve ONLY setups with genuine high-earning swing-intraday expansion and institutional conviction — there is NO maximum cap and NO minimum quota (set standAside=true with approvedSetups=[] if zero setups qualify).
+1. Review every candidate in the Stage-1 Quantitative Shortlist below. When the shortlist has viable setups, approve the top 1–2 highest-conviction setups (or more if clearly exceptional) — do NOT unnecessarily veto every candidate. Reserve standAside=true with approvedSetups=[] ONLY for extreme crash/panic/event-shock days or when the Stage-1 shortlist is empty.
 2. Never invent new symbols outside the Quantitative Shortlist below.
 3. Any candidate marked [ALREADY_LOCKED_TODAY] should remain in approvedSetups unless an acute HIGH_EVENT_RISK news shock occurred.
-4. Reject weak, thin-margin, or trapped setups: e.g., insufficient room to T1/T2, overhead Call Wall / Put Wall blocking Target 1, counter-sector drag, negative/mediocre backtest edge, elevated event/earnings/RBI risk, missing volume confirmation, or exhausted RSI chasing.
-5. For every approved setup, assign grade A+ (6/6 and exceptional expansion) or A (high conviction), and write a crisp 2-sentence institutional thesis AND a specific invalidationRule (price/VWAP/time condition that voids the trade).
+4. Prefer setups with clean T1/T2 expansion, clear Call Wall / Put Wall room, healthy RSI, and positive/acceptable backtest edge; downgrade/reject clearly inferior or trapped setups while ensuring the best 1–2 viable setups pass on normal trading days.
+5. For every approved setup, assign grade A+ (5–6/6 gates and strong expansion) or A (best available high-conviction setup), and write a crisp 2-sentence institutional thesis AND a specific invalidationRule (price/VWAP/time condition that voids the trade).
 6. For every rejected candidate from the shortlist, give a concise institutional reason why it was rejected.
 
 Live Benchmark Indices:
@@ -213,12 +231,13 @@ Long-Term Accumulation Candidates:
 ${ltList}`;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await withGeminiTimeout(
+      ai.models.generateContent({
       model: 'gemini-4-hydrogen',
       contents: prompt,
       config: {
         systemInstruction:
-          'Act as a disciplined Indian equities risk committee prioritizing capital preservation and genuine high-conviction setups over bulk signals, with no fixed minimum or maximum quota.',
+          'Act as a disciplined Indian equities risk committee prioritizing quality over bulk noise while approving the top 1–2 highest-conviction viable setups on normal sessions (reserve standAside=true for extreme shock days or empty shortlists).',
         responseMimeType: 'application/json',
         thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
         responseSchema: {
@@ -313,7 +332,7 @@ ${ltList}`;
           ],
         },
       },
-    });
+    }), 30000);
 
     const rawText = (response.text ?? '{}').trim();
     const parsed = JSON.parse(rawText) as {
@@ -560,13 +579,13 @@ export async function generateDeskCommitteeReview(
     .join('\n');
 
   const prompt = `You are the Chief Risk Committee for the ${deskTitle} desk (${deskScopeNote}).
-Your mandate is QUALITY OVER QUANTITY — NEVER issue bulk consecutive trades ("ek ke bad ek trade nhi") and NEVER issue thin-margin scalps. There is NO fixed minimum or maximum number of setups. Decide purely on high-earning target potential, setup structure, multi-timeframe alignment, VIX regime, options walls, backtest edge, and macro/news risks how many setups (0, 1, 2, 4, or more) genuinely qualify today.
+Your mandate is QUALITY OVER QUANTITY — NEVER issue bulk consecutive trades ("ek ke bad ek trade nhi") and NEVER issue thin-margin scalps. However, traders expect at least 1–2 top-conviction, actionable setups per active day when the Stage-1 shortlist contains viable candidates.
 
 Rules:
-1. Review every candidate in the Stage-1 Quantitative Shortlist below. Approve ONLY setups with genuine high-earning follow-through and institutional edge — there is NO upper limit and NO minimum quota (set standAside=true and approvedSetups=[] if zero qualify).
+1. Review every candidate in the Stage-1 Quantitative Shortlist below. When viable candidates exist, approve the top 1–2 highest-conviction setups (or more if clearly exceptional) rather than setting standAside=true unnecessarily. Reserve standAside=true with approvedSetups=[] ONLY for extreme crash/event-shock days or an empty shortlist.
 2. Never invent symbols outside the Quantitative Shortlist below.
 3. Any candidate marked [ALREADY_LOCKED_TODAY] should stay in approvedSetups unless an acute HIGH_EVENT_RISK shock occurred.
-4. Reject correlated/redundant noise, thin-margin targets, or trapped setups: e.g., overhead Call Wall / Put Wall blocking Target 1, negative/weak backtest edge, counter-trend drag, low participation, or exhausted chasing.
+4. Reject correlated/redundant noise, thin-margin targets, or clearly trapped setups; prioritize the cleanest 1–2 setups with strong structure, room before Call/Put Wall, and sensible R:R.
 5. For every approved setup, assign grade A+ or A, a concise 2-sentence institutional thesis, and a concrete invalidationRule.
 6. For every rejected candidate from the shortlist, give a concise institutional disqualification reason.
 
@@ -583,11 +602,12 @@ Stage-1 Quantitative Shortlist (${shortlistCandidates.length} candidates):
 ${candidateList}`;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await withGeminiTimeout(
+      ai.models.generateContent({
       model: 'gemini-4-hydrogen',
       contents: prompt,
       config: {
-        systemInstruction: `Act as a strict institutional risk committee for ${deskTitle}. Eliminate bulk/low-conviction trades and approve only truly qualified setups with zero fixed quota.`,
+        systemInstruction: `Act as a disciplined institutional risk committee for ${deskTitle}. Avoid bulk noise, while approving the top 1–2 viable setups on normal sessions (reserve standAside=true for extreme shock days or empty shortlists).`,
         responseMimeType: 'application/json',
         thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
         responseSchema: {
@@ -625,7 +645,7 @@ ${candidateList}`;
           required: ['marketBias', 'standAside', 'committeeVerdict', 'approvedSetups', 'rejectedByAi'],
         },
       },
-    });
+    }), 30000);
 
     const parsed = JSON.parse((response.text ?? '{}').trim()) as {
       marketBias?: string;
