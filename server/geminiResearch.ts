@@ -202,15 +202,16 @@ export async function generateMorningResearch(
     .join('\n');
 
   const prompt = `You are the Chief Investment Risk Committee for an institutional Indian equity desk.
-Your mandate is QUALITY OVER QUANTITY — no bulk noise and NO thin 1–2 point scalps. However, traders rely on at least 1–2 actionable, highest-conviction setups per active session when the Stage-1 shortlist contains viable candidates. Decide based on target expansion, technical alignment, market regime, VIX, options walls, backtest edge, and news/event risks which setups deserve approval.
+Your mandate is QUALITY OVER QUANTITY — STRICTLY MAXIMUM 2–3 top-qualified setups per day (NEVER more than 3), and NO thin 1–2 point scalps. If the market is overly volatile (India VIX > 18 / HIGH_VOL or sharp VIX spike >= 12%), issue ZERO recommendations (standAside=true, approvedSetups=[]).
 
 Rules for your AI Rejection Committee review:
-1. Review every candidate in the Stage-1 Quantitative Shortlist below. When the shortlist has viable setups, approve the top 1–2 highest-conviction setups (or more if clearly exceptional) — do NOT unnecessarily veto every candidate. Reserve standAside=true with approvedSetups=[] ONLY for extreme crash/panic/event-shock days or when the Stage-1 shortlist is empty.
-2. Never invent new symbols outside the Quantitative Shortlist below.
-3. Any candidate marked [ALREADY_LOCKED_TODAY] should remain in approvedSetups unless an acute HIGH_EVENT_RISK news shock occurred.
-4. Prefer setups with clean T1/T2 expansion, clear Call Wall / Put Wall room, healthy RSI, and positive/acceptable backtest edge; downgrade/reject clearly inferior or trapped setups while ensuring the best 1–2 viable setups pass on normal trading days.
-5. For every approved setup, assign grade A+ (5–6/6 gates and strong expansion) or A (best available high-conviction setup), and write a crisp 2-sentence institutional thesis AND a specific invalidationRule (price/VWAP/time condition that voids the trade).
-6. For every rejected candidate from the shortlist, give a concise institutional reason why it was rejected.
+1. Review every candidate in the Stage-1 Quantitative Shortlist below. If India VIX > 18 (HIGH_VOL) or VIX spiked >= 12%, set standAside=true and approvedSetups=[] immediately.
+2. On LOW_VOL or NORMAL_VOL days with viable setups, approve the top 2–3 highest-conviction setups (STRICT MAX 3, never 4+).
+3. Never invent new symbols outside the Quantitative Shortlist below.
+4. Any candidate marked [ALREADY_LOCKED_TODAY] should remain in approvedSetups unless an acute HIGH_EVENT_RISK shock or high volatility triggered.
+5. Prefer setups with clean T1/T2 expansion, clear Call Wall / Put Wall room, healthy RSI, and solid backtest edge; reject lower-ranked setups beyond the top 2–3.
+6. For every approved setup, assign grade A+ (5–6/6 gates and strong expansion) or A (best available high-conviction setup), and write a crisp 2-sentence institutional thesis AND a specific invalidationRule (price/VWAP/time condition that voids the trade).
+7. For every rejected candidate from the shortlist, give a concise institutional reason why it was rejected.
 
 Live Benchmark Indices:
 ${indexList || 'NIFTY 50, SENSEX, BANK NIFTY'}
@@ -579,15 +580,16 @@ export async function generateDeskCommitteeReview(
     .join('\n');
 
   const prompt = `You are the Chief Risk Committee for the ${deskTitle} desk (${deskScopeNote}).
-Your mandate is QUALITY OVER QUANTITY — NEVER issue bulk consecutive trades ("ek ke bad ek trade nhi") and NEVER issue thin-margin scalps. However, traders expect at least 1–2 top-conviction, actionable setups per active day when the Stage-1 shortlist contains viable candidates.
+Your mandate is QUALITY OVER QUANTITY — STRICTLY MAXIMUM 2–3 top-qualified setups per day (NEVER more than 3), NO bulk consecutive trades, and NO thin-margin scalps. If the market is overly volatile (India VIX > 18 / HIGH_VOL or sharp VIX spike >= 12%), issue ZERO recommendations (standAside=true, approvedSetups=[]).
 
 Rules:
-1. Review every candidate in the Stage-1 Quantitative Shortlist below. When viable candidates exist, approve the top 1–2 highest-conviction setups (or more if clearly exceptional) rather than setting standAside=true unnecessarily. Reserve standAside=true with approvedSetups=[] ONLY for extreme crash/event-shock days or an empty shortlist.
-2. Never invent symbols outside the Quantitative Shortlist below.
-3. Any candidate marked [ALREADY_LOCKED_TODAY] should stay in approvedSetups unless an acute HIGH_EVENT_RISK shock occurred.
-4. Reject correlated/redundant noise, thin-margin targets, or clearly trapped setups; prioritize the cleanest 1–2 setups with strong structure, room before Call/Put Wall, and sensible R:R.
-5. For every approved setup, assign grade A+ or A, a concise 2-sentence institutional thesis, and a concrete invalidationRule.
-6. For every rejected candidate from the shortlist, give a concise institutional disqualification reason.
+1. Review every candidate in the Stage-1 Quantitative Shortlist below. If India VIX > 18 (HIGH_VOL) or VIX spiked >= 12%, set standAside=true and approvedSetups=[] immediately.
+2. On LOW_VOL or NORMAL_VOL days with viable candidates, approve the top 2–3 highest-conviction setups (STRICT MAX 3, never 4+).
+3. Never invent symbols outside the Quantitative Shortlist below.
+4. Any candidate marked [ALREADY_LOCKED_TODAY] should stay in approvedSetups unless an acute HIGH_EVENT_RISK shock or high volatility triggered.
+5. Reject correlated/redundant noise, thin-margin targets, or lower-ranked setups beyond the top 2–3.
+6. For every approved setup, assign grade A+ or A, a concise 2-sentence institutional thesis, and a concrete invalidationRule.
+7. For every rejected candidate from the shortlist, give a concise institutional disqualification reason.
 
 Benchmarks:
 ${benchmarkLine || 'Live Indian benchmarks'}

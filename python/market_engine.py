@@ -2261,21 +2261,20 @@ def evaluate_quality_gates(setup, rs_label="NIFTY", vol_label="Volume ≥ 1.20x"
     return gates, passed_count, core_passed
 
 
-def select_qualified_shortlist(analyzed, locked_inputs):
+MAX_DAILY_SHORTLIST = 3
+
+
+def is_high_volatility(vix_regime):
+    if not vix_regime:
+        return False
+    regime = str(vix_regime.get("regime") or "").upper()
+    vix_val = float(vix_regime.get("value") or 0.0)
+    chg_pct = abs(float(vix_regime.get("changePct") or 0.0))
+    return regime == "HIGH_VOL" or vix_val > 18.0 or chg_pct >= 12.0
+
+
+def select_qualified_shortlist(analyzed, locked_inputs, vix_regime=None, max_daily=MAX_DAILY_SHORTLIST):
     analyzed_by_sym = {a["symbol"]: a for a in analyzed}
-    shortlist_candidates = []
-    shortlisted_syms = set()
-
-    for item in (locked_inputs or []):
-        sym = item.get("symbol")
-        direction = item.get("direction")
-        a = analyzed_by_sym.get(sym)
-        if not a or sym in shortlisted_syms:
-            continue
-        chosen = a["buySetup"] if direction == "BUY" else a["sellSetup"]
-        shortlist_candidates.append(chosen)
-        shortlisted_syms.add(sym)
-
     ranked_primaries = sorted(
         [a["buySetup"] if a["primaryDirection"] == "BUY" else a["sellSetup"] for a in analyzed],
         key=lambda s: (
@@ -2286,8 +2285,48 @@ def select_qualified_shortlist(analyzed, locked_inputs):
         reverse=True,
     )
 
-    # Primary pass: selective institutional quality (≥5/6 gates + Conviction + Participation + Room/R:R/OI clearance)
+    # High-volatility stand-aside protection: issue 0 recommendations when market is overly volatile.
+    if is_high_volatility(vix_regime):
+        vix_val = float((vix_regime or {}).get("value") or 0.0)
+        vix_chg = float((vix_regime or {}).get("changePct") or 0.0)
+        reason_txt = (
+            f"High volatility protection (India VIX {vix_val:.2f}, {vix_chg:+.2f}%) — standing aside today"
+        )
+        vol_rejections = [
+            {
+                "symbol": cand["symbol"],
+                "name": cand["name"],
+                "sector": cand["sector"],
+                "direction": cand["direction"],
+                "ltp": cand["ltp"],
+                "score": cand["score"],
+                "gatesPassed": int(cand.get("gatesPassed") or 0),
+                "stage": "QUANT_GATE",
+                "reason": reason_txt,
+            }
+            for cand in ranked_primaries
+        ]
+        return [], vol_rejections
+
+    shortlist_candidates = []
+    shortlisted_syms = set()
+
+    for item in (locked_inputs or []):
+        if len(shortlist_candidates) >= max_daily:
+            break
+        sym = item.get("symbol")
+        direction = item.get("direction")
+        a = analyzed_by_sym.get(sym)
+        if not a or sym in shortlisted_syms:
+            continue
+        chosen = a["buySetup"] if direction == "BUY" else a["sellSetup"]
+        shortlist_candidates.append(chosen)
+        shortlisted_syms.add(sym)
+
+    # Primary pass: selective institutional quality (≥5/6 gates + Conviction + Participation + Room/R:R/OI clearance), capped at max_daily (3)
     for cand in ranked_primaries:
+        if len(shortlist_candidates) >= max_daily:
+            break
         if cand["symbol"] in shortlisted_syms:
             continue
         gates = cand.get("qualityGates") or []
@@ -2302,11 +2341,10 @@ def select_qualified_shortlist(analyzed, locked_inputs):
             shortlist_candidates.append(cand)
             shortlisted_syms.add(cand["symbol"])
 
-    # Daily 1–2 minimum floor: avoid multi-day zero-trade droughts by promoting up to 2 highest-ranked
-    # viable setups (strong score, ≥2/3 MTF alignment, clean OI room, non-catastrophic backtest & R:R ≥ 1.5).
-    if len(shortlist_candidates) < 2:
+    # Normal/low-vol daily floor: target at least 2 top-qualified setups (max 3) on calm trading days.
+    if len(shortlist_candidates) < min(2, max_daily):
         for cand in ranked_primaries:
-            if len(shortlist_candidates) >= 2:
+            if len(shortlist_candidates) >= min(2, max_daily):
                 break
             if cand["symbol"] in shortlisted_syms:
                 continue
@@ -2348,6 +2386,18 @@ def select_qualified_shortlist(analyzed, locked_inputs):
                 shortlisted_syms.add(cand["symbol"])
                 break
 
+    # Final strict sort & cap at max_daily (3)
+    shortlist_candidates = sorted(
+        shortlist_candidates,
+        key=lambda s: (
+            int(s.get("gatesPassed") or 0),
+            float(s.get("score") or 0.0),
+            float((s.get("backtest") or {}).get("avgReturnR") or 0.0),
+        ),
+        reverse=True,
+    )[:max_daily]
+    shortlisted_syms = {s["symbol"] for s in shortlist_candidates}
+
     quant_rejections = []
     for cand in ranked_primaries:
         if cand["symbol"] in shortlisted_syms:
@@ -2366,7 +2416,11 @@ def select_qualified_shortlist(analyzed, locked_inputs):
             "score": cand["score"],
             "gatesPassed": int(cand.get("gatesPassed") or 0),
             "stage": "QUANT_GATE",
-            "reason": " · ".join(failed[:3]) if failed else "Did not pass Stage-1 quality thresholds",
+            "reason": (
+                " · ".join(failed[:3])
+                if failed
+                else f"Capped to top {max_daily} daily setups (ranked below today's top picks)"
+            ),
         })
 
     return shortlist_candidates, quant_rejections
@@ -2479,12 +2533,11 @@ def handle_fetch_and_analyze(payload):
     quotes = [a["quote"] for a in analyzed]
     quotes_map = {q["symbol"]: q for q in quotes}
 
-    # Preserve locked qualified setups for today, then pass all quantitative gate-passing candidates (no min/max cap) for AI Committee review
+    # Cap daily shortlist at top 3 qualified setups; stand aside automatically when India VIX indicates high volatility
     shortlist_candidates, quant_rejections = select_qualified_shortlist(
-        analyzed, payload.get("lockedSignals") or []
+        analyzed, payload.get("lockedSignals") or [], vix_regime=vix_regime
     )
 
-    # Stage-1 passes all qualified candidates directly to AI Committee without any hardcoded min/max count
     top_intraday = shortlist_candidates
 
     # Select top 6 long-term accumulation candidates
@@ -2957,7 +3010,7 @@ def handle_fetch_msc(payload):
             evaluate_quality_gates(setup, rs_label="Commodities Median", vol_label=vol_lbl, vol_unit=vol_u)
 
     shortlist_candidates, quant_rejections = select_qualified_shortlist(
-        analyzed, payload.get("lockedSignals") or []
+        analyzed, payload.get("lockedSignals") or [], vix_regime=vix_regime
     )
     quotes = [a["quote"] for a in analyzed]
 
@@ -3178,9 +3231,9 @@ def handle_fetch_indices(payload):
                 setup["score"] = round(setup["score"] + 1.1, 2)
             evaluate_quality_gates(setup, rs_label="NIFTY", vol_label=vol_lbl, vol_unit=vol_u)
 
-    # Stage-1 Gatekeeper: forward only qualified F&O Index & Stock setups (no bulk dump, no hardcoded min/max cap)
+    # Stage-1 Gatekeeper: top 2–3 max daily F&O Index & Stock setups; stand aside on high volatility
     shortlist_candidates, quant_rejections = select_qualified_shortlist(
-        analyzed, payload.get("lockedSignals") or []
+        analyzed, payload.get("lockedSignals") or [], vix_regime=vix_regime
     )
     shortlist_candidates = sorted(
         shortlist_candidates,
