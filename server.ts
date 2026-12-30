@@ -775,8 +775,6 @@ async function getFreshMarketAnalysis(force = false, includeNews = false): Promi
   }
 }
 
-const MAX_DAILY_RECOMMENDATIONS = 3;
-
 function isHighVolatilityMarket(
   vixRegime?: { value?: number; changePct?: number; regime?: string } | null
 ): boolean {
@@ -785,19 +783,6 @@ function isHighVolatilityMarket(
   const value = Number(vixRegime.value || 0);
   const changePct = Math.abs(Number(vixRegime.changePct || 0));
   return regime === 'HIGH_VOL' || value > 18 || changePct >= 12;
-}
-
-function rankTopRecommendations<T extends { gatesPassed?: number; score?: number }>(
-  list: T[],
-  limit = MAX_DAILY_RECOMMENDATIONS
-): T[] {
-  return [...list]
-    .sort(
-      (a, b) =>
-        Number(b.gatesPassed || 0) - Number(a.gatesPassed || 0) ||
-        Number(b.score || 0) - Number(a.score || 0)
-    )
-    .slice(0, limit);
 }
 
 function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
@@ -837,20 +822,17 @@ function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
 
     const approvedRaw = brief.standAside
       ? []
-      : rankTopRecommendations(
-          shortlist
-            .filter((s) => approvedMap.has(s.symbol.toUpperCase()))
-            .map((s) => {
-              const info = approvedMap.get(s.symbol.toUpperCase())!;
-              return {
-                ...s,
-                aiGrade: info.grade,
-                aiThesis: info.thesis,
-                invalidationRule: info.invalidationRule,
-              };
-            }),
-          MAX_DAILY_RECOMMENDATIONS
-        );
+      : shortlist
+          .filter((s) => approvedMap.has(s.symbol.toUpperCase()))
+          .map((s) => {
+            const info = approvedMap.get(s.symbol.toUpperCase())!;
+            return {
+              ...s,
+              aiGrade: info.grade,
+              aiThesis: info.thesis,
+              invalidationRule: info.invalidationRule,
+            };
+          });
 
     const lockedApproved =
       approvedRaw.length > 0 ? lockAndHydrateSignals('intraday_aplus', approvedRaw) : [];
@@ -899,19 +881,13 @@ function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
     };
   }
 
-  // Fallback when AI Committee has not completed or key is unavailable: surface top 2–3 max qualified setups
+  // Fallback when AI Committee has not completed or key is unavailable: surface ONLY 6/6 perfect quant setups (no thin-margin or forced signals)
   const lockedTodaySyms = new Set(
     getLockedSignalsForScope('intraday_aplus').map((x) => x.symbol)
   );
-  let eliteQuantOnly = rankTopRecommendations(
-    shortlist.filter(
-      (s) => Number(s.gatesPassed || 0) >= 5 || lockedTodaySyms.has(s.symbol)
-    ),
-    MAX_DAILY_RECOMMENDATIONS
+  const eliteQuantOnly = shortlist.filter(
+    (s) => Number(s.gatesPassed || 0) >= 6 || lockedTodaySyms.has(s.symbol)
   );
-  if (eliteQuantOnly.length === 0 && shortlist.length > 0) {
-    eliteQuantOnly = rankTopRecommendations(shortlist, MAX_DAILY_RECOMMENDATIONS);
-  }
   const eliteSymSet = new Set(eliteQuantOnly.map((s) => s.symbol));
   const quantOnlyNotes: QuantRejectionOutput[] = shortlist
     .filter((s) => !eliteSymSet.has(s.symbol))
@@ -928,7 +904,7 @@ function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
         (s.qualityGates || [])
           .filter((g) => !g.passed)
           .map((g) => `${g.label} (${g.detail})`)
-          .join(' · ') || 'Held for AI Committee confirmation',
+          .join(' · ') || 'Held for AI Committee confirmation (below 6/6 quant perfection)',
     }));
 
   const quantCandidates = eliteQuantOnly.map((s) => ({
@@ -940,12 +916,12 @@ function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
     : lockAndHydrateSignals('intraday_aplus', quantCandidates);
 
   const verdict = researchInFlight
-    ? 'AI Trade Committee is reviewing the Stage-1 high-conviction shortlist...'
+    ? 'AI Trade Committee is reviewing the Stage-1 high-earning shortlist...'
     : finalSignals.length > 0
-    ? `${finalSignals.length} top-ranked setup${
+    ? `${finalSignals.length} setup${
         finalSignals.length === 1 ? '' : 's'
-      } cleared balanced quantitative screening (AI Committee review pending/unavailable).`
-    : '0 setups qualified across quantitative screening today — stand aside.';
+      } passed all 6/6 high-earning quantitative gates (AI Committee review pending/unavailable).`
+    : '0 setups passed all 6/6 high-earning quantitative gates today — stand aside.';
 
   return {
     intradaySignals: finalSignals,
@@ -1010,20 +986,17 @@ function buildDeskFilteredView(
 
     const approvedRaw = review.standAside
       ? []
-      : rankTopRecommendations(
-          shortlist
-            .filter((s) => approvedMap.has(s.symbol.toUpperCase()))
-            .map((s) => {
-              const info = approvedMap.get(s.symbol.toUpperCase())!;
-              return {
-                ...s,
-                aiGrade: info.grade,
-                aiThesis: info.thesis,
-                invalidationRule: info.invalidationRule,
-              };
-            }),
-          MAX_DAILY_RECOMMENDATIONS
-        );
+      : shortlist
+          .filter((s) => approvedMap.has(s.symbol.toUpperCase()))
+          .map((s) => {
+            const info = approvedMap.get(s.symbol.toUpperCase())!;
+            return {
+              ...s,
+              aiGrade: info.grade,
+              aiThesis: info.thesis,
+              invalidationRule: info.invalidationRule,
+            };
+          });
 
     const lockedApproved =
       approvedRaw.length > 0 ? lockAndHydrateSignals(scope, approvedRaw) : [];
@@ -1077,15 +1050,9 @@ function buildDeskFilteredView(
   const lockedDeskSyms = new Set(
     getLockedSignalsForScope(scope).map((x) => x.symbol)
   );
-  let eliteDeskOnly = rankTopRecommendations(
-    shortlist.filter(
-      (s) => Number(s.gatesPassed || 0) >= 5 || lockedDeskSyms.has(s.symbol)
-    ),
-    MAX_DAILY_RECOMMENDATIONS
+  const eliteDeskOnly = shortlist.filter(
+    (s) => Number(s.gatesPassed || 0) >= 6 || lockedDeskSyms.has(s.symbol)
   );
-  if (eliteDeskOnly.length === 0 && shortlist.length > 0) {
-    eliteDeskOnly = rankTopRecommendations(shortlist, MAX_DAILY_RECOMMENDATIONS);
-  }
   const eliteDeskSet = new Set(eliteDeskOnly.map((s) => s.symbol));
   const deskHoldNotes: QuantRejectionOutput[] = shortlist
     .filter((s) => !eliteDeskSet.has(s.symbol))
@@ -1102,7 +1069,7 @@ function buildDeskFilteredView(
         (s.qualityGates || [])
           .filter((g) => !g.passed)
           .map((g) => `${g.label} (${g.detail})`)
-          .join(' · ') || 'Held for AI Committee confirmation',
+          .join(' · ') || 'Held for AI Committee confirmation (below 6/6 quant perfection)',
     }));
 
   const quantCandidates = eliteDeskOnly.map((s) => ({
@@ -1116,10 +1083,10 @@ function buildDeskFilteredView(
   const verdict = inFlight
     ? `AI Trade Committee is reviewing Stage-1 ${deskLabel} candidates...`
     : finalSignals.length > 0
-    ? `${finalSignals.length} top-ranked ${deskLabel} setup${
+    ? `${finalSignals.length} ${deskLabel} setup${
         finalSignals.length === 1 ? '' : 's'
-      } cleared balanced quantitative screening (AI Committee review pending/unavailable).`
-    : `0 ${deskLabel} setups qualified across quantitative screening today — stand aside.`;
+      } passed all 6/6 high-earning quantitative gates (AI Committee review pending/unavailable).`
+    : `0 ${deskLabel} setups passed all 6/6 high-earning quantitative gates today — stand aside.`;
 
   return {
     signals: finalSignals,

@@ -1732,60 +1732,47 @@ def analyze_stock(item, intraday_data, hourly_data, daily_data, vix_regime, brok
     vwap = compute_vwap(candles)
     bb_upper, bb_mid, bb_lower = compute_bollinger(closes, 20)
 
-    # Use recent completed/active window (last 3 bars) so a partial live bar or 3:30pm closing auction
-    # stub does not collapse vol_surge to ~0.0x–0.2x against full 15m bars.
-    recent_start = max(0, len(candles) - 3)
-    baseline_end = max(1, recent_start)
-    prior_start = max(0, baseline_end - 20)
-    vols = [c["volume"] for c in candles[prior_start:baseline_end] if c["volume"] > 0]
-    if not vols:
-        vols = [c["volume"] for c in candles[max(0, len(candles) - 21):-1] if c["volume"] > 0]
-    recent_vols = [c["volume"] for c in candles[recent_start:] if c["volume"] > 0]
-    if vols and recent_vols:
+    # Use the latest completed full 15m bar; step back only if the final bar is empty or a stub closing/live tick.
+    active_vol_idx = len(candles) - 1
+    prior_check_start = max(0, active_vol_idx - 20)
+    prior_check_vols = [c["volume"] for c in candles[prior_check_start:active_vol_idx] if c["volume"] > 0]
+    baseline_check_vol = statistics.mean(prior_check_vols) if prior_check_vols else 0.0
+    if candles[active_vol_idx]["volume"] <= 0 or (
+        baseline_check_vol > 0 and candles[active_vol_idx]["volume"] < baseline_check_vol * 0.40
+    ):
+        for idx in range(len(candles) - 2, max(-1, len(candles) - 4), -1):
+            if candles[idx]["volume"] > 0:
+                active_vol_idx = idx
+                break
+    latest_vol = candles[active_vol_idx]["volume"]
+    prior_start = max(0, active_vol_idx - 20)
+    vols = [c["volume"] for c in candles[prior_start:active_vol_idx] if c["volume"] > 0]
+    if vols and latest_vol > 0:
         avg_vol = statistics.mean(vols)
-        last_bar_vol = candles[-1]["volume"]
-        # If the final bar is a stub (<55% of baseline) and an earlier bar in the last 3 exists, use the strongest active bar.
-        if (last_bar_vol <= 0 or (avg_vol > 0 and last_bar_vol < avg_vol * 0.55)) and len(candles) >= 2:
-            prev_active = [c["volume"] for c in candles[recent_start:-1] if c["volume"] > 0]
-            latest_vol = max(prev_active) if prev_active else max(recent_vols)
-        else:
-            latest_vol = max(recent_vols[-2:]) if len(recent_vols) >= 2 else recent_vols[-1]
         vol_surge = round(latest_vol / avg_vol, 2) if avg_vol > 0 else 1.0
     else:
-        # Spot index feeds (e.g. ^NSEI, ^BSESN) often omit cash volume; measure active bar range vs 20-bar average
+        # Spot index feeds (e.g. ^NSEI, ^BSESN) often omit cash volume; measure latest completed bar range vs 20-bar average
+        active_rng_idx = len(candles) - 1
+        prior_check_rngs = [
+            (c["high"] - c["low"])
+            for c in candles[prior_check_start:active_rng_idx]
+            if (c["high"] - c["low"]) > 0.05
+        ]
+        baseline_check_rng = statistics.mean(prior_check_rngs) if prior_check_rngs else 0.0
+        last_rng = candles[active_rng_idx]["high"] - candles[active_rng_idx]["low"]
+        if last_rng <= 0.05 or (baseline_check_rng > 0 and last_rng < baseline_check_rng * 0.40):
+            for idx in range(len(candles) - 2, max(-1, len(candles) - 4), -1):
+                if (candles[idx]["high"] - candles[idx]["low"]) > 0.05:
+                    active_rng_idx = idx
+                    break
+        rng_start = max(0, active_rng_idx - 20)
         ranges = [
             (c["high"] - c["low"])
-            for c in candles[prior_start:baseline_end]
+            for c in candles[rng_start:active_rng_idx]
             if (c["high"] - c["low"]) > 0.05
         ]
-        if not ranges:
-            ranges = [
-                (c["high"] - c["low"])
-                for c in candles[max(0, len(candles) - 21):-1]
-                if (c["high"] - c["low"]) > 0.05
-            ]
         avg_rng = statistics.mean(ranges) if ranges else 1.0
-        recent_rngs = [
-            (c["high"] - c["low"])
-            for c in candles[recent_start:]
-            if (c["high"] - c["low"]) > 0.05
-        ]
-        if not recent_rngs:
-            for idx in range(len(candles) - 1, max(-1, len(candles) - 7), -1):
-                r = candles[idx]["high"] - candles[idx]["low"]
-                if r > 0.05:
-                    recent_rngs = [r]
-                    break
-        last_rng = candles[-1]["high"] - candles[-1]["low"]
-        if (last_rng <= 0.05 or (avg_rng > 0 and last_rng < avg_rng * 0.55)) and len(candles) >= 2:
-            prev_rngs = [
-                (c["high"] - c["low"])
-                for c in candles[recent_start:-1]
-                if (c["high"] - c["low"]) > 0.05
-            ]
-            cur_rng = max(prev_rngs) if prev_rngs else (max(recent_rngs) if recent_rngs else 0.01)
-        else:
-            cur_rng = max(recent_rngs[-2:]) if len(recent_rngs) >= 2 else (recent_rngs[-1] if recent_rngs else 0.01)
+        cur_rng = max(candles[active_rng_idx]["high"] - candles[active_rng_idx]["low"], 0.01)
         vol_surge = round(cur_rng / avg_rng, 2) if avg_rng > 0 else 1.0
 
     day_high = broker_quote["high"] if broker_quote else max(c["high"] for c in candles[-18:])
@@ -2154,7 +2141,7 @@ def evaluate_open_signals_against_candles(open_signals, candles_by_symbol):
     return resolutions
 
 
-def evaluate_quality_gates(setup, rs_label="NIFTY", vol_label="Volume ≥ 1.20x", vol_unit="20-bar avg"):
+def evaluate_quality_gates(setup, rs_label="NIFTY", vol_label="Volume ≥ 1.45x", vol_unit="20-bar avg"):
     direction = setup.get("direction", "BUY")
     mtf_obj = setup.get("mtf") or {}
     aligned = int(mtf_obj.get("alignedCount") or 0)
@@ -2178,29 +2165,29 @@ def evaluate_quality_gates(setup, rs_label="NIFTY", vol_label="Volume ≥ 1.20x"
     t1_pct = float(setup.get("target1Pct") or (abs(t1 - entry) / max(entry, 0.01) * 100.0))
     daily_atr_pct = float(setup.get("dailyAtrPct") or 0.0)
 
-    min_vol = 1.15 if "Range" in vol_label else 1.20
-    min_t1_pct = 0.85 if is_index else 1.50
-    min_atr_pct = 0.85 if is_index else 1.30
-    rsi_sweet = (42.0 <= rsi14 <= 72.0) if direction == "BUY" else (28.0 <= rsi14 <= 58.0)
+    min_vol = 1.35 if "Range" in vol_label else 1.45
+    min_t1_pct = 1.00 if is_index else 2.00
+    min_atr_pct = 1.15 if is_index else 1.95
+    rsi_sweet = (44.0 <= rsi14 <= 69.0) if direction == "BUY" else (31.0 <= rsi14 <= 56.0)
 
     g1_pass = aligned == 3
-    g2_pass = score >= 9.5 and score_spread >= 2.5 and rsi_sweet
+    g2_pass = score >= 11.2 and score_spread >= 4.2 and rsi_sweet
     g3_pass = vol_surge >= min_vol
     g4_pass = (
         (direction == "BUY" and sec_status != "LAGGING" and sec_rs >= 0.10)
         or (direction == "SELL" and sec_status != "LEADING" and sec_rs <= -0.10)
     )
-    g5_pass = bt_win >= 50.0 and bt_avg_r >= 0.05
+    g5_pass = bt_win >= 55.0 and bt_avg_r >= 0.25
     oi_clear = (
         (cw >= t1 * 0.994 or cw <= 0.0)
         if direction == "BUY"
         else (pw <= t1 * 1.006 or pw <= 0.0)
     )
-    g6_pass = rr_val >= 1.80 and t1_pct >= min_t1_pct and daily_atr_pct >= min_atr_pct and oi_clear
+    g6_pass = rr_val >= 2.10 and t1_pct >= min_t1_pct and daily_atr_pct >= min_atr_pct and oi_clear
 
     if not rsi_sweet:
         g2_detail = f"Score {score:.1f} · RSI {rsi14:.1f} exhausted"
-    elif score_spread < 2.5:
+    elif score_spread < 4.2:
         g2_detail = f"Score {score:.1f} · Weak edge ({score_spread:.1f})"
     else:
         g2_detail = f"Score {score:.2f} · RSI {rsi14:.1f}"
@@ -2208,11 +2195,11 @@ def evaluate_quality_gates(setup, rs_label="NIFTY", vol_label="Volume ≥ 1.20x"
     if not oi_clear:
         g6_detail = f"Blocked by {'Call' if direction == 'BUY' else 'Put'} Wall ₹{int(cw if direction == 'BUY' else pw)}"
     elif t1_pct < min_t1_pct:
-        g6_detail = f"Thin T1 {t1_pct:.2f}% (< {min_t1_pct:.2f}%)"
+        g6_detail = f"Thin T1 {t1_pct:.2f}% (< {min_t1_pct:.1f}%)"
     elif daily_atr_pct < min_atr_pct:
         g6_detail = f"Low Daily ATR {daily_atr_pct:.2f}% (< {min_atr_pct:.2f}%)"
-    elif rr_val < 1.80:
-        g6_detail = f"Low R:R 1:{rr_val:.1f} (< 1:1.8)"
+    elif rr_val < 2.10:
+        g6_detail = f"Low R:R 1:{rr_val:.1f} (< 1:2.1)"
     else:
         g6_detail = f"T1 +{t1_pct:.2f}% · ATR {daily_atr_pct:.1f}% · 1:{rr_val:.1f}"
 
@@ -2225,7 +2212,7 @@ def evaluate_quality_gates(setup, rs_label="NIFTY", vol_label="Volume ≥ 1.20x"
         },
         {
             "key": "momentum_score",
-            "label": "Conviction ≥ 9.5",
+            "label": "Conviction ≥ 11.2",
             "passed": g2_pass,
             "detail": g2_detail,
         },
@@ -2257,11 +2244,8 @@ def evaluate_quality_gates(setup, rs_label="NIFTY", vol_label="Volume ≥ 1.20x"
     passed_count = sum(1 for g in gates if g["passed"])
     setup["qualityGates"] = gates
     setup["gatesPassed"] = passed_count
-    core_passed = g2_pass and g3_pass and g6_pass and passed_count >= 5
-    return gates, passed_count, core_passed
-
-
-MAX_DAILY_SHORTLIST = 3
+    core_passed = g1_pass and g2_pass and g3_pass and g5_pass and g6_pass
+    return gates, passed_count, (core_passed and passed_count >= 5)
 
 
 def is_high_volatility(vix_regime):
@@ -2273,7 +2257,7 @@ def is_high_volatility(vix_regime):
     return regime == "HIGH_VOL" or vix_val > 18.0 or chg_pct >= 12.0
 
 
-def select_qualified_shortlist(analyzed, locked_inputs, vix_regime=None, max_daily=MAX_DAILY_SHORTLIST):
+def select_qualified_shortlist(analyzed, locked_inputs, vix_regime=None):
     analyzed_by_sym = {a["symbol"]: a for a in analyzed}
     ranked_primaries = sorted(
         [a["buySetup"] if a["primaryDirection"] == "BUY" else a["sellSetup"] for a in analyzed],
@@ -2312,8 +2296,6 @@ def select_qualified_shortlist(analyzed, locked_inputs, vix_regime=None, max_dai
     shortlisted_syms = set()
 
     for item in (locked_inputs or []):
-        if len(shortlist_candidates) >= max_daily:
-            break
         sym = item.get("symbol")
         direction = item.get("direction")
         a = analyzed_by_sym.get(sym)
@@ -2323,10 +2305,8 @@ def select_qualified_shortlist(analyzed, locked_inputs, vix_regime=None, max_dai
         shortlist_candidates.append(chosen)
         shortlisted_syms.add(sym)
 
-    # Primary pass: selective institutional quality (≥5/6 gates + Conviction + Participation + Room/R:R/OI clearance), capped at max_daily (3)
+    # Strict quality-only pass: NO forced minimum quota; only setups clearing ALL 5 core gates qualify.
     for cand in ranked_primaries:
-        if len(shortlist_candidates) >= max_daily:
-            break
         if cand["symbol"] in shortlisted_syms:
             continue
         gates = cand.get("qualityGates") or []
@@ -2334,69 +2314,14 @@ def select_qualified_shortlist(analyzed, locked_inputs, vix_regime=None, max_dai
         passed_cnt = int(cand.get("gatesPassed") or 0)
         if (
             passed_cnt >= 5
+            and g_map.get("mtf_aligned")
             and g_map.get("momentum_score")
             and g_map.get("volume_surge")
+            and g_map.get("backtest_edge")
             and g_map.get("rr_oi_room")
         ):
             shortlist_candidates.append(cand)
             shortlisted_syms.add(cand["symbol"])
-
-    # Normal/low-vol daily floor: target at least 2 top-qualified setups (max 3) on calm trading days.
-    if len(shortlist_candidates) < min(2, max_daily):
-        for cand in ranked_primaries:
-            if len(shortlist_candidates) >= min(2, max_daily):
-                break
-            if cand["symbol"] in shortlisted_syms:
-                continue
-            score = float(cand.get("score") or 0.0)
-            aligned = int((cand.get("mtf") or {}).get("alignedCount") or 0)
-            entry = float(cand.get("entryPrice") or 0.0)
-            t1 = float(cand.get("targetPrice1") or 0.0)
-            sl = float(cand.get("stopLoss") or 0.0)
-            rr_val = abs(t1 - entry) / max(abs(entry - sl), 0.01)
-            bt = cand.get("backtest") or {}
-            bt_win = float(bt.get("winRatePct") or 0.0)
-            bt_avg_r = float(bt.get("avgReturnR") or 0.0)
-            opt = cand.get("optionStructure") or {}
-            cw = float(opt.get("callWall") or 0.0)
-            pw = float(opt.get("putWall") or 0.0)
-            direction = cand.get("direction", "BUY")
-            oi_clear = (
-                (cw >= t1 * 0.994 or cw <= 0.0)
-                if direction == "BUY"
-                else (pw <= t1 * 1.006 or pw <= 0.0)
-            )
-            if (
-                score >= 9.0
-                and aligned >= 2
-                and rr_val >= 1.50
-                and oi_clear
-                and (bt_win >= 42.0 or bt_avg_r >= -0.35)
-            ):
-                shortlist_candidates.append(cand)
-                shortlisted_syms.add(cand["symbol"])
-
-    # If still completely empty on an unusually calm day, surface the single best aligned setup (score ≥ 9.0)
-    if len(shortlist_candidates) == 0:
-        for cand in ranked_primaries:
-            score = float(cand.get("score") or 0.0)
-            aligned = int((cand.get("mtf") or {}).get("alignedCount") or 0)
-            if score >= 9.0 and aligned >= 2:
-                shortlist_candidates.append(cand)
-                shortlisted_syms.add(cand["symbol"])
-                break
-
-    # Final strict sort & cap at max_daily (3)
-    shortlist_candidates = sorted(
-        shortlist_candidates,
-        key=lambda s: (
-            int(s.get("gatesPassed") or 0),
-            float(s.get("score") or 0.0),
-            float((s.get("backtest") or {}).get("avgReturnR") or 0.0),
-        ),
-        reverse=True,
-    )[:max_daily]
-    shortlisted_syms = {s["symbol"] for s in shortlist_candidates}
 
     quant_rejections = []
     for cand in ranked_primaries:
@@ -2416,11 +2341,7 @@ def select_qualified_shortlist(analyzed, locked_inputs, vix_regime=None, max_dai
             "score": cand["score"],
             "gatesPassed": int(cand.get("gatesPassed") or 0),
             "stage": "QUANT_GATE",
-            "reason": (
-                " · ".join(failed[:3])
-                if failed
-                else f"Capped to top {max_daily} daily setups (ranked below today's top picks)"
-            ),
+            "reason": " · ".join(failed[:3]) if failed else "Did not pass strict Stage-1 high-earning thresholds",
         })
 
     return shortlist_candidates, quant_rejections
@@ -2997,7 +2918,7 @@ def handle_fetch_msc(payload):
         rs = round(a["quote"]["changePct"] - median_chg, 2)
         status = "LEADING" if rs > 0.25 else "LAGGING" if rs < -0.25 else "INLINE"
         has_vol = float(a["quote"].get("volume") or 0.0) > 0
-        vol_lbl = "Volume ≥ 1.20x" if has_vol else "Range Exp ≥ 1.15x"
+        vol_lbl = "Volume ≥ 1.45x" if has_vol else "Range Exp ≥ 1.35x"
         vol_u = "20-bar avg" if has_vol else "20-bar range"
         for key in ("buySetup", "sellSetup"):
             setup = a[key]
@@ -3219,7 +3140,7 @@ def handle_fetch_indices(payload):
         rs = round(a["quote"]["changePct"] - nifty_chg, 2)
         status = "LEADING" if rs > 0.15 else "LAGGING" if rs < -0.15 else "INLINE"
         has_vol = float(a["quote"].get("volume") or 0.0) > 0
-        vol_lbl = "Volume ≥ 1.20x" if has_vol else "Range Exp ≥ 1.15x"
+        vol_lbl = "Volume ≥ 1.45x" if has_vol else "Range Exp ≥ 1.35x"
         vol_u = "20-bar avg" if has_vol else "20-bar range"
         for key in ("buySetup", "sellSetup"):
             setup = a[key]
@@ -3584,15 +3505,15 @@ def handle_instrument_detail(payload):
 
     has_vol = float(analyzed["quote"].get("volume") or 0.0) > 0
     if is_commodity:
-        vol_lbl = "Volume ≥ 1.20x" if has_vol else "Range Exp ≥ 1.15x"
+        vol_lbl = "Volume ≥ 1.15x" if has_vol else "Range Exp ≥ 1.35x"
         vol_u = "20-bar avg" if has_vol else "20-bar range"
         rs_label = "Commodities Median"
     elif item.get("indexSegment") in ("CORE", "FNO_BROAD", "SECTORAL"):
-        vol_lbl = "Volume ≥ 1.20x" if has_vol else "Range Exp ≥ 1.15x"
+        vol_lbl = "Volume ≥ 1.45x" if has_vol else "Range Exp ≥ 1.35x"
         vol_u = "20-bar avg" if has_vol else "20-bar range"
         rs_label = "NIFTY"
     else:
-        vol_lbl = "Volume ≥ 1.20x"
+        vol_lbl = "Volume ≥ 1.15x"
         vol_u = "20-bar avg"
         rs_label = "NIFTY"
 
