@@ -840,7 +840,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   </section>
                 )}
 
-                <Nifty500WatchPanel />
+                <Nifty500WatchPanel signals={data.intradaySignals || []} />
 
                 {/* Morning Research Brief Summary (below Top Intraday Opportunities) */}
                 <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-4">

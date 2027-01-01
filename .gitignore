@@ -9,3 +9,7 @@ coverage/
 
 .venv/
 data/store.json
+
+/data/equity-research.json*
+__pycache__/
+*.pyc

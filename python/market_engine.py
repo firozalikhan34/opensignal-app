@@ -998,7 +998,7 @@ def aggregate_hourly_candles(candles_15m):
     return {"candles": grouped}
 
 
-def fetch_index_snapshot(idx_item):
+def fetch_index_snapshot(idx_item, allow_synthetic=True):
     try:
         data = fetch_yahoo_candles(
             idx_item["symbol"],
@@ -1028,6 +1028,8 @@ def fetch_index_snapshot(idx_item):
     except Exception:
         pass
 
+    if not allow_synthetic:
+        return None
     # Fallback deterministic baseline if Yahoo unreachable
     det = generate_deterministic_candles(
         {"symbol": idx_item["symbol"], "basePrice": idx_item["basePrice"]},
@@ -1053,7 +1055,7 @@ def fetch_index_snapshot(idx_item):
     }
 
 
-def fetch_india_vix():
+def fetch_india_vix(require_fresh=False):
     try:
         url = (
             f"https://query1.finance.yahoo.com/v8/finance/chart/"
@@ -1065,7 +1067,15 @@ def fetch_india_vix():
             meta = result.get("meta") or {}
             closes = (((result.get("indicators") or {}).get("quote") or [None])[0] or {}).get("close") or []
             clean_closes = [float(c) for c in closes if c is not None]
-            vix = float(meta.get("regularMarketPrice") or (clean_closes[-1] if clean_closes else 17.32))
+            if not meta.get("regularMarketPrice") and not clean_closes:
+                raise ValueError('No VIX observation')
+            if require_fresh:
+                observed = datetime.fromtimestamp(int(meta.get('regularMarketTime') or 0), IST)
+                now = datetime.now(tz=IST)
+                if observed.date() != now.date() or not 0 <= (now-observed).total_seconds() <= 35*60:
+                    raise ValueError('Stale VIX observation')
+            vix = float(meta.get("regularMarketPrice") or clean_closes[-1])
+            if not math.isfinite(vix) or vix <= 0: raise ValueError('Invalid VIX')
             prev = float(
                 meta.get("previousClose")
                 or (clean_closes[-2] if len(clean_closes) >= 2 else vix)
@@ -2348,16 +2358,25 @@ def select_qualified_shortlist(analyzed, locked_inputs, vix_regime=None):
 
 
 def handle_fetch_and_analyze(payload):
-    from nifty500_universe import load_universe
+    from nifty500_universe import load_universe, scan_batches, candle_data_status
+    from nifty500_scan import valid_ohlcv
+    scan_time = datetime.now(tz=IST)
+    minutes = scan_time.hour * 60 + scan_time.minute
+    market_open = scan_time.weekday() < 5 and 555 <= minutes < 930
     csv_path = os.environ.get("NIFTY500_CSV_PATH")
     if not csv_path:
         return {"ok": False, "error": "NIFTY500_CSV_PATH is not configured"}
     universe = load_universe(csv_path, WATCHLIST)
-    brokers = payload.get("brokers") or {}
+    batches = scan_batches(universe, 50)
+    batch_index = payload.get("batchIndex", 0)
+    if not isinstance(batch_index, int) or not 0 <= batch_index < len(batches):
+        return {"ok": False, "error": "Invalid market batch"}
+    instruments = batches[batch_index]
+    brokers = {}  # The legacy broker bundle covers only a fixed subset of equities.
     alerts = payload.get("alerts") or []
     open_signals = payload.get("openSignals") or []
 
-    data_source = "Cached Market Baseline"
+    data_source = "Yahoo Finance completed candles (third-party)"
     broker_quotes = None
 
     upstox_quotes = fetch_upstox_quotes(brokers.get("upstox"))
@@ -2370,7 +2389,7 @@ def handle_fetch_and_analyze(payload):
             broker_quotes = angel_quotes
             data_source = "Angel One SmartAPI"
 
-    vix_regime = fetch_india_vix()
+    vix_regime = fetch_india_vix(require_fresh=market_open)
 
     def process_item(item):
         sym = item["symbol"]
@@ -2388,37 +2407,42 @@ def handle_fetch_and_analyze(payload):
 
         if not intraday_data or not daily_data:
             return None, False
-        from nifty500_scan import valid_ohlcv
-        if not valid_ohlcv(intraday_data["candles"]) or not valid_ohlcv(daily_data["candles"]):
+        try:
+            bars = [b for b in intraday_data["candles"] if datetime.fromtimestamp(int(b['ts']), IST) + timedelta(minutes=15) <= scan_time]
+            daily = [b for b in daily_data['candles'] if datetime.fromtimestamp(int(b['ts']), IST).date() < scan_time.date()]
+            if len(bars) < 34 or len(daily) < 50 or not valid_ohlcv(bars) or not valid_ohlcv(daily): return None, False
+            last = datetime.fromtimestamp(int(bars[-1]['ts']), IST)
+            last_daily = datetime.fromtimestamp(int(daily[-1]['ts']), IST).date()
+            if (scan_time.date()-last_daily).days > 7 or (scan_time.date()-last.date()).days > 7: return None, False
+            if candle_data_status(bars, source='YAHOO', expected_session=scan_time.date() if market_open else last.date(), now=scan_time, max_age_minutes=35 if market_open else None) != 'VALID': return None, False
+            if candle_data_status(daily, source='YAHOO', expected_session=last_daily, now=scan_time, min_bars=50) != 'VALID': return None, False
+            previous = [b for b in bars if datetime.fromtimestamp(int(b['ts']), IST).date() < last.date()]
+            if not previous: return None, False
+            current = [b for b in bars if datetime.fromtimestamp(int(b['ts']), IST).date() == last.date()]
+            if not any(b['volume'] > 0 for b in current): return None, False
+            clean = dict(intraday_data, candles=bars, ltp=bars[-1]['close'], prevClose=previous[-1]['close'])
+            result = analyze_stock(dict(item, basePrice=clean['ltp']), clean, aggregate_hourly_candles(bars), dict(daily_data,candles=daily), vix_regime, None, None)
+            result['quote']['candleAt'] = last.isoformat()
+            for setup in (result['buySetup'],result['sellSetup']): setup['candleAt'] = last.isoformat()
+            result['longTerm']['candleAt'] = last.isoformat()
+            return result, True
+        except Exception:
             return None, False
-        hourly_data = aggregate_hourly_candles(intraday_data["candles"])
-        item = dict(item, basePrice=intraday_data["ltp"])
-
-        bq = broker_quotes.get(sym) if broker_quote_exists(broker_quotes, sym) else None
-        return analyze_stock(
-            item,
-            intraday_data,
-            hourly_data,
-            daily_data,
-            vix_regime,
-            bq,
-            brokers.get("upstox"),
-        ), hit
 
     include_news = bool(payload.get("includeNews", False))
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        stock_fut = pool.map(process_item, universe.instruments)
-        idx_fut = pool.map(fetch_index_snapshot, INDICES)
+        stock_fut = pool.map(process_item, instruments)
+        idx_fut = pool.map(lambda i: fetch_index_snapshot(i, allow_synthetic=False), INDICES)
         news_list = fetch_market_news() if include_news else []
         results = list(stock_fut)
-        indices_list = list(idx_fut)
+        indices_list = [i for i in idx_fut if i is not None]
 
     analyzed = [r[0] for r in results if r[0] is not None]
     yahoo_hits = sum(1 for r in results if r[1])
 
-    if not broker_quotes and yahoo_hits >= 4:
-        data_source = "NSE Public Feed"
+    if not yahoo_hits:
+        data_source = "Market data unavailable"
 
     # Sector Relative Strength Rotation vs NIFTY 50
     nifty_item = next((i for i in indices_list if i["symbol"] == "NIFTY50"), None)
@@ -2452,10 +2476,7 @@ def handle_fetch_and_analyze(payload):
             if sec_info:
                 setup["sectorRelativeStrength"] = sec_info["relativeStrength"]
                 setup["sectorStatus"] = sec_info["status"]
-                if setup["direction"] == "BUY" and sec_info["status"] == "LEADING":
-                    setup["score"] = round(setup["score"] + 1.1, 2)
-                elif setup["direction"] == "SELL" and sec_info["status"] == "LAGGING":
-                    setup["score"] = round(setup["score"] + 1.1, 2)
+
             evaluate_quality_gates(setup)
 
     quotes = [a["quote"] for a in analyzed]
@@ -2466,7 +2487,7 @@ def handle_fetch_and_analyze(payload):
         analyzed, payload.get("lockedSignals") or [], vix_regime=vix_regime
     )
 
-    if not is_indian_equity_market_open():
+    if not market_open or vix_regime.get("source") != "Live NSE VIX":
         shortlist_candidates = []
     top_intraday = shortlist_candidates
 
@@ -2491,11 +2512,12 @@ def handle_fetch_and_analyze(payload):
     open_resolutions = evaluate_open_signals_against_candles(open_signals, candles_by_symbol)
     alert_evals = evaluate_alerts_list(alerts, quotes_map)
 
-    equity_open = is_indian_equity_market_open()
+    equity_open = market_open
     return {
         "ok": True,
         "marketOpen": equity_open,
-        "generatedAt": datetime.now(tz=IST).isoformat() if equity_open else last_nse_session_close_dt().isoformat(),
+        "generatedAt": scan_time.isoformat(),
+        "batchIndex": batch_index, "batchCount": len(batches), "universeSize": len(universe.instruments), "attempted": len(instruments),
         "dataSource": data_source,
         "vixRegime": vix_regime,
         "sectorRotation": sector_rotation,
@@ -3612,6 +3634,9 @@ def main():
         cmd = payload.get("command", "fetch_and_analyze")
         if cmd == "fetch_and_analyze":
             out = handle_fetch_and_analyze(payload)
+        elif cmd == "company_research_batch":
+            from company_research import research_batch
+            out = research_batch(os.environ.get("NIFTY500_CSV_PATH", ""), payload.get("batchIndex", 0), payload.get("freshFundamentals", []))
         elif cmd == "scan_nifty500_batch":
             out = handle_nifty500_scan(payload)
         elif cmd == "fetch_live_tickers":

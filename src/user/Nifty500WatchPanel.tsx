@@ -1,112 +1,27 @@
 import { useEffect, useState } from 'react';
 import { apiRequest } from '../lib/api';
+import type { IntradaySignal } from '../types';
+import type { createEquityResearchWorker } from '../../server/equityResearchWorker';
+import type { createEquityMarketCache } from '../../server/equityMarketCache';
 
-interface WatchCandidate {
-  symbol: string;
-  name: string;
-  direction: 'BUY' | 'SELL';
-  ltp: number;
-  score: number;
-  volumeSurge: number;
-  alignedTimeframes: number;
-  candleAt: string;
-  status: 'WATCH_ONLY';
-}
-interface WatchSnapshot {
-  sessionDateIST: string;
-  status: 'NOT_CONFIGURED' | 'MARKET_CLOSED' | 'SCANNING' | 'DEGRADED' | 'READY' | 'WAITING';
-  universeSize: number;
-  batchesCovered: number;
-  batchCount: number;
-  attempted: number;
-  analyzed: number;
-  reasonCounts: Record<string, number>;
-  lastScanAt: string | null;
-  lastError: string | null;
-  legacyCount: number | null;
-  missingLegacy: string[];
-  candidates: WatchCandidate[];
-}
-
-const statusLabels: Record<WatchSnapshot['status'], string> = {
-  NOT_CONFIGURED: 'Official constituent CSV not configured',
-  MARKET_CLOSED: 'Outside regular market hours',
-  SCANNING: 'Scanning next batch',
-  DEGRADED: 'Scan incomplete — data or provider error',
-  READY: 'Latest batch results available',
-  WAITING: 'Waiting for first scan',
-};
-const istTime = (value: string) => new Date(value).toLocaleString('en-IN', {
-  timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
-});
-const rupee = (value: number) => value.toLocaleString('en-IN', { style: 'currency', currency: 'INR' });
-
-export function Nifty500WatchPanel() {
-  const [data, setData] = useState<WatchSnapshot | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const controller = new AbortController();
-    const load = async () => {
-      try {
-        const next = await apiRequest<WatchSnapshot>('/api/market/nifty500-watch', { signal: controller.signal });
-        if (!next || next.universeSize !== 500 || !Array.isArray(next.candidates) || !next.reasonCounts || !(next.status in statusLabels)) {
-          throw new Error('Invalid scanner response');
-        }
-        if (active) { setData(next); setError(null); }
-      } catch (err) {
-        if (active) { setData(null); setError(err instanceof Error ? err.message : 'Unable to load scanner'); }
-      } finally {
-        if (active) timer = setTimeout(() => { void load(); }, 30_000);
-      }
-    };
-    void load();
-    return () => { active = false; controller.abort(); clearTimeout(timer); };
-  }, []);
-
-  return (
-    <section className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900" aria-label="Nifty 500 opportunity watch">
-      <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">Nifty 500 Opportunity Watch</h2>
-      <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">Research watchlist only. Not confirmed trades, entry calls or profit forecasts.</p>
-      {error ? <p role="alert" className="mt-3 text-sm text-amber-700 dark:text-amber-300">{error}</p> :
-        !data ? <p className="mt-3 text-sm text-slate-500">Loading scanner status…</p> : <>
-          <p role="status" className="mt-3 text-sm font-medium">{statusLabels[data.status]} · {data.sessionDateIST} IST</p>
-          <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
-            {[
-              ['Stocks covered', data.attempted + ' / ' + data.universeSize],
-              ['Analyzed', String(data.analyzed)],
-              ['Batches covered', data.batchesCovered + ' / ' + data.batchCount],
-              ['Fresh watch candidates', String(data.candidates.length)],
-            ].map(([label, value]) => <div key={label} className="rounded-lg bg-slate-50 p-3 dark:bg-slate-800">
-              <div className="text-xs text-slate-500 dark:text-slate-400">{label}</div>
-              <div className="mt-1 text-lg font-semibold tabular-nums">{value}</div>
-            </div>)}
-          </div>
-          {data.lastScanAt && <p className="mt-2 text-xs text-slate-500">Last completed batch: {istTime(data.lastScanAt)} IST. Counts reflect the latest result per batch today, not a simultaneous full-market snapshot.</p>}
-          {data.lastError && <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">{data.lastError}</p>}
-          {data.missingLegacy.length > 0 && <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">Former watchlist symbols absent from official index: {data.missingLegacy.join(', ')}</p>}
-          {Object.keys(data.reasonCounts).length > 0 && <details className="mt-3 text-sm">
-            <summary className="cursor-pointer font-medium">Scan diagnostics</summary>
-            <dl className="mt-2 grid grid-cols-2 gap-2 text-xs">
-              {Object.entries(data.reasonCounts).sort((a, b) => b[1] - a[1]).map(([reason, count]) => <div key={reason} className="flex justify-between gap-2"><dt>{reason.replace(/_/g, ' ')}</dt><dd className="tabular-nums">{count}</dd></div>)}
-            </dl>
-          </details>}
-          {data.candidates.length ? <div className="mt-4 overflow-x-auto">
-            <table className="w-full min-w-[620px] text-left text-sm">
-              <thead className="text-xs text-slate-500"><tr>{['Stock', 'Bias', 'Last completed close', 'Score', 'Volume ratio', 'Trend alignment', 'Candle (IST)'].map(h => <th key={h} className="px-2 py-2 font-medium">{h}</th>)}</tr></thead>
-              <tbody>{data.candidates.map(c => <tr key={c.symbol} className="border-t border-slate-200 dark:border-slate-800">
-                <td className="px-2 py-2"><div className="font-semibold">{c.symbol}</div><div className="text-xs text-slate-500">{c.name}</div></td>
-                <td className="px-2 py-2">{c.direction === 'BUY' ? 'Bullish' : 'Bearish'}</td>
-                <td className="px-2 py-2 tabular-nums">{rupee(c.ltp)}</td>
-                <td className="px-2 py-2 tabular-nums">{c.score.toFixed(1)}</td>
-                <td className="px-2 py-2 tabular-nums">{c.volumeSurge.toFixed(2)}x</td>
-                <td className="px-2 py-2">{c.alignedTimeframes}/3</td>
-                <td className="px-2 py-2 text-xs">{istTime(c.candleAt)}</td>
-              </tr>)}</tbody>
-            </table>
-          </div> : <p className="mt-4 text-sm text-slate-500">No fresh watch candidates available. See scan coverage and diagnostics above before interpreting an empty list.</p>}
-        </>}
-    </section>
-  );
+type Snapshot = {marketScan: ReturnType<ReturnType<typeof createEquityMarketCache>['snapshot']>['marketScan']; companyResearch: ReturnType<ReturnType<typeof createEquityResearchWorker>['snapshot']>};
+const fmtTime=(value:string|null)=>value?new Date(value).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'}):'Not yet';
+const rupee=(n:number)=>Number.isFinite(n)?n.toLocaleString('en-IN',{style:'currency',currency:'INR'}):'Unavailable';
+export function Nifty500WatchPanel({signals=[]}:{signals?:IntradaySignal[]}) {
+  const [data,setData]=useState<Snapshot|null>(null),[error,setError]=useState<string|null>(null);
+  useEffect(()=>{let active=true;let timer:ReturnType<typeof setTimeout>;const controller=new AbortController();const load=async()=>{try{const next=await apiRequest<Snapshot>('/api/market/nifty500-watch',{signal:controller.signal});if(!next?.marketScan||!next?.companyResearch)throw new Error('Invalid research snapshot');if(active){setData(next);setError(null)}}catch(e){if(active)setError(e instanceof Error?e.message:'Research unavailable')}finally{if(active)timer=setTimeout(()=>void load(),15000)}};void load();return()=>{active=false;controller.abort();clearTimeout(timer)}},[]);
+  const scan=data?.marketScan, research=data?.companyResearch;
+  return <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 space-y-4" aria-label="Nifty 500 research and signals">
+    <div><h2 className="text-xl font-semibold">Nifty 500 · Research & qualified setups</h2><p className="text-xs text-slate-500">Company research runs around the clock. Intraday setups require fresh completed market candles; research watches are not confirmed trades.</p></div>
+    {error&&<p role="alert" className="text-sm text-amber-600">{error}</p>}
+    {scan&&research?<><div className="grid grid-cols-2 gap-3 sm:grid-cols-4">{[['Market scan',`${scan.analyzed}/${scan.universeSize}`],['Market batches',`${scan.batchesCovered}/10`],['Companies checked',`${research.companiesChecked}/500`],['Reported fundamentals',`${research.fundamentalsAvailable}/500`]].map(([label,value])=><div key={label} className="rounded-lg bg-slate-100 p-3 dark:bg-slate-800"><div className="text-xs text-slate-500">{label}</div><strong className="text-lg tabular-nums">{value}</strong></div>)}</div>
+      <p className="text-xs text-slate-500">Market: {scan.marketOpen?'Regular hours':'Closed / research only'} · {scan.status} · Last scan {fmtTime(scan.lastScanAt)} IST<br/>Company research: {research.status} · {research.newsAvailable} news sources checked successfully · Last check {fmtTime(research.lastRun)} IST. Counts are rolling coverage, not simultaneous.</p>
+      {(scan.error||research.error)&&<p className="text-sm text-amber-600">{scan.error||research.error}</p>}
+      <h3 className="font-semibold">Qualified intraday setups</h3>
+      {scan.marketOpen&&signals.length?<div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">{signals.map(s=><div key={`${s.symbol}:${s.direction}`} className="rounded-lg border border-slate-200 dark:border-slate-700 p-3"><div className="flex justify-between"><strong>{s.symbol}</strong><span className={s.direction==='BUY'?'text-emerald-600':'text-red-600'}>{s.direction}</span></div><div className="text-xs text-slate-500">{s.name}</div><dl className="grid grid-cols-2 gap-2 mt-3 text-xs">{[['Entry',rupee(s.entryPrice)],['Target 1',rupee(s.targetPrice1)],['Target 2',rupee(s.targetPrice2)],['Stop loss',rupee(s.stopLoss)],['Risk/reward',s.riskRewardRatio]].map(([k,v])=><div key={k}><dt className="text-slate-500">{k}</dt><dd className="font-semibold">{v}</dd></div>)}</dl></div>)}</div>:<p className="text-sm text-slate-500">{scan.marketOpen?'No fully qualified fresh setup currently. Incomplete coverage is not a zero-opportunity conclusion.':'Intraday confirmations paused until fresh data in the next regular session.'}</p>}
+      <h3 className="font-semibold">Company research / next-session watch</h3>
+      {research.watch.length?<div className="grid gap-3 md:grid-cols-2">{research.watch.map(w=><article className="rounded-lg border border-slate-200 dark:border-slate-700 p-3 space-y-2" key={w.symbol}><div className="font-semibold">{w.symbol} · {w.name}</div><div className="text-xs text-slate-500">{w.bias.replaceAll('_',' ')} · Watch only, not an entry signal</div><p className="text-sm">Revenue YoY {w.revenue?`${w.revenue.changePct.toFixed(1)}% (${w.revenue.latest.period}, ${w.revenue.latest.currency})`:'unavailable'} · Net income YoY {w.profit?`${w.profit.changePct.toFixed(1)}% (${w.profit.latest.period}, ${w.profit.latest.currency})`:'unavailable'}</p><a className="text-xs text-blue-600" href={w.uri} target="_blank" rel="noreferrer">Reported financials: {w.source}</a><ul className="text-xs list-disc pl-4">{w.news.map(n=><li key={n.uri}><a href={n.uri} target="_blank" rel="noreferrer">{n.title} · {n.source}</a></li>)}</ul></article>)}</div>:<p className="text-sm text-slate-500">No company has a comparable reported year-over-year metric and recent company headlines yet. Missing data is not treated as zero or positive news.</p>}
+      <h3 className="font-semibold">Latest company headlines</h3><ul className="space-y-1 text-xs">{research.news.slice(0,8).map(n=><li key={n.uri}><a href={n.uri} rel="noreferrer" target="_blank"><strong>{n.symbol}</strong> · {n.title} · {n.source} · {fmtTime(n.publishedAt)} IST</a></li>)}</ul>
+    </>:<p className="text-sm text-slate-500">Waiting for the first cached research snapshot…</p>}
+  </section>;
 }

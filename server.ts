@@ -30,7 +30,8 @@ import {
   validateSmtpHost,
 } from './server/mailer.ts';
 import { runPythonEngine } from './server/pythonBridge.ts';
-import { nifty500Worker, startNifty500Worker } from './server/nifty500Worker.ts';
+import { createEquityMarketCache, regularEquityOpen, type EquityBatch } from './server/equityMarketCache.ts';
+import { equityResearchWorker, startEquityResearchWorker } from './server/equityResearchWorker.ts';
 import {
   hashPassword,
   maskSecret,
@@ -220,9 +221,6 @@ const VALID_ALERT_CONDITIONS = new Set([
 ]);
 
 let cachedMarket: PythonAnalysisOutput | null = null;
-let cachedMarketAt = 0;
-let cachedMarketSessionKey = '';
-let marketInFlight: Promise<PythonAnalysisOutput> | null = null;
 
 interface MscAnalysisOutput {
   ok: boolean;
@@ -342,8 +340,6 @@ interface LiveTickerPayload {
 
 const sseClients = new Set<express.Response>();
 let liveTickerTimer: ReturnType<typeof setInterval> | null = null;
-let liveTickInFlight = false;
-let lastClosedStreamBroadcastKey = '';
 
 interface IndianMarketSessionStatus {
   isOpen: boolean;
@@ -386,7 +382,7 @@ function getIndianMarketSessionStatus(now = new Date()): IndianMarketSessionStat
       message: 'NSE & BSE are closed on Saturdays and Sundays. Showing last settled closing prices.',
     };
   }
-  if (mins < 9 * 60) {
+  if (mins < 9 * 60 + 15) {
     return {
       isOpen: false,
       mcxOpen: false,
@@ -394,18 +390,18 @@ function getIndianMarketSessionStatus(now = new Date()): IndianMarketSessionStat
       isWeekendClosed: false,
       lastCloseKey: `PRE:${ymd}`,
       title: 'Pre-Market · Opens 09:15 IST',
-      message: 'Showing previous session settled closing prices until 09:00 IST.',
+      message: 'Showing previous session settled closing prices until 09:15 IST.',
     };
   }
-  if (mins >= 15 * 60 + 40) {
+  if (mins >= 15 * 60 + 30) {
     return {
       isOpen: false,
       mcxOpen: mins < 23 * 60 + 30,
       phase: 'POST_CLOSE',
       isWeekendClosed: false,
       lastCloseKey: `POST:${ymd}`,
-      title: 'Market Closed (Settled at 15:40 IST)',
-      message: 'NSE & BSE trading closed at 15:30 IST and settled by 15:40 IST. Live ticks paused until next trading session.',
+      title: 'Market Closed (15:30 IST)',
+      message: 'NSE & BSE regular trading closed at 15:30 IST. Live ticks paused until next trading session.',
     };
   }
   return {
@@ -415,7 +411,7 @@ function getIndianMarketSessionStatus(now = new Date()): IndianMarketSessionStat
     isWeekendClosed: false,
     lastCloseKey: `LIVE:${ymd}`,
     title: 'NSE & BSE Live Market Session',
-    message: 'Live quotes active (09:00–15:40 IST).',
+    message: 'Regular market hours (09:15–15:30 IST).',
   };
 }
 
@@ -450,86 +446,11 @@ function mergeIndicesWithSparkline(
 }
 
 async function pumpLiveTickers(): Promise<void> {
-  if (sseClients.size === 0 || liveTickInFlight) return;
-  const session = getIndianMarketSessionStatus();
-  // Once closed and already synced for this closed session window, do not poll or mutate prices
-  if (!session.isOpen && cachedMarket && lastClosedStreamBroadcastKey === session.lastCloseKey) {
-    return;
-  }
-
-  liveTickInFlight = true;
-  try {
-    const store = readStore();
-    const res = await runPythonEngine<LiveTickerPayload>(
-      {
-        command: 'fetch_live_tickers',
-        brokers: store.brokers,
-      },
-      5000
-    );
-    if (!res.ok) return;
-
-    let broadcastIndices: IndexQuoteOutput[] = (res.indices || []).map((idx) => ({
-      ...idx,
-      sparkline: idx.sparkline || [idx.ltp],
-    }));
-
-    if (cachedMarket) {
-      broadcastIndices = mergeIndicesWithSparkline(cachedMarket.indices || [], res.indices || []);
-      cachedMarket.indices = broadcastIndices;
-      cachedMarket.generatedAt = res.generatedAt;
-      if (res.dataSource) {
-        cachedMarket.dataSource = res.dataSource;
-      }
-
-      const tickMap = new Map((res.quoteTicks || []).map((t) => [t.symbol, t]));
-      for (const q of cachedMarket.quotes) {
-        const t = tickMap.get(q.symbol);
-        if (t) {
-          q.ltp = t.ltp;
-          q.change = t.change;
-          q.changePct = t.changePct;
-          q.high = t.high;
-          q.low = t.low;
-          if (t.volume > 0) q.volume = t.volume;
-        }
-      }
-      for (const sig of cachedMarket.intradaySignals) {
-        const t = tickMap.get(sig.symbol);
-        if (t) {
-          sig.ltp = t.ltp;
-        }
-      }
-      cachedMarketSessionKey = session.lastCloseKey;
-    }
-
-    if (!session.isOpen) {
-      lastClosedStreamBroadcastKey = session.lastCloseKey;
-    } else {
-      lastClosedStreamBroadcastKey = '';
-    }
-
-    const frame = `event: tick\ndata: ${JSON.stringify({
-      generatedAt: res.generatedAt,
-      dataSource: res.dataSource,
-      marketClosed: !session.isOpen,
-      marketSession: session,
-      indices: broadcastIndices,
-      quoteTicks: res.quoteTicks || [],
-    })}\n\n`;
-
-    for (const client of sseClients) {
-      try {
-        client.write(frame);
-      } catch {
-        sseClients.delete(client);
-      }
-    }
-  } catch {
-    // Keep stream alive across transient upstream hiccups
-  } finally {
-    liveTickInFlight = false;
-  }
+  if(!sseClients.size) return;
+  const market=refreshStockSnapshot();
+  const session=getIndianMarketSessionStatus();
+  const frame=`event: tick\ndata: ${JSON.stringify({generatedAt:market.generatedAt,dataSource:market.dataSource,marketClosed:!regularEquityOpen(),marketSession:session,indices:market.indices,quoteTicks:market.quotes.map(q=>({symbol:q.symbol,ltp:q.ltp,prevClose:q.prevClose,change:q.change,changePct:q.changePct,high:q.high,low:q.low,volume:q.volume}))})}\n\n`;
+  for(const client of sseClients) { try{client.write(frame)}catch{/* disconnected */} }
 }
 
 function ensureLiveTickerLoop(): void {
@@ -717,71 +638,26 @@ function lockAndHydrateSignals<
   return hydrated;
 }
 
-async function getFreshMarketAnalysis(force = false, includeNews = false): Promise<PythonAnalysisOutput> {
-  const now = Date.now();
-  const session = getIndianMarketSessionStatus();
-  if (!force && !includeNews && cachedMarket) {
-    if (!session.isOpen && cachedMarketSessionKey === session.lastCloseKey) {
-      return cachedMarket;
-    }
-    if (session.isOpen && now - cachedMarketAt < 15000) {
-      return cachedMarket;
-    }
-  }
-  if (!force && marketInFlight) {
-    return marketInFlight;
-  }
-
-  const exec = (async () => {
-    const store = readStore();
-    const openSignals = store.signalHistory
-      .filter((h) => h.status === 'OPEN' && (!h.category || h.category === 'INTRADAY'))
-      .map((h) => ({
-        id: h.id,
-        symbol: h.symbol,
-        direction: h.direction,
-        entryPrice: h.entryPrice,
-        targetPrice1: h.targetPrice1,
-        targetPrice2: h.targetPrice2,
-        stopLoss: h.stopLoss,
-        status: h.status,
-        hitLevel: h.hitLevel,
-        hitPrice: h.hitPrice,
-        createdAt: h.createdAt,
-      }));
-    const lockedSignals = getLockedSignalsForScope('intraday_aplus');
-    const result = await runPythonEngine<PythonAnalysisOutput>({
-      command: 'fetch_and_analyze',
-      brokers: store.brokers,
-      alerts: [],
-      openSignals,
-      lockedSignals,
-      includeNews,
-    });
-    if (!result.ok) {
-      throw new Error(result.error || 'Python analysis failed');
-    }
-    if (result.marketNews && result.marketNews.length > 0) {
-      cachedNews = result.marketNews;
-      void processHighImpactNewsEmails(cachedNews).catch(() => undefined);
-    }
-    cachedMarket = result;
-    cachedMarketAt = Date.now();
-    cachedMarketSessionKey = getIndianMarketSessionStatus().lastCloseKey;
-    return result;
-  })();
-
-  if (!force) {
-    marketInFlight = exec;
-  }
-
-  try {
-    return await exec;
-  } finally {
-    if (!force) {
-      marketInFlight = null;
-    }
-  }
+const stockMarketCache = createEquityMarketCache(async batchIndex => {
+  const store = readStore();
+  const openSignals = store.signalHistory.filter(h => h.status === 'OPEN' && (!h.category || h.category === 'INTRADAY'));
+  return runPythonEngine<EquityBatch>({command:'fetch_and_analyze',batchIndex,openSignals,lockedSignals:getLockedSignalsForScope('intraday_aplus'),includeNews:false},120_000);
+});
+function refreshStockSnapshot(): PythonAnalysisOutput {
+  const snapshot = stockMarketCache.snapshot();
+  cachedMarket = snapshot as PythonAnalysisOutput;
+  cachedNews = equityResearchWorker.snapshot().news;
+  return cachedMarket;
+}
+function startStockMarketWorker() {
+  const cycle = async () => { await stockMarketCache.tick(); refreshStockSnapshot(); setTimeout(() => void cycle(), 15_000); };
+  void cycle();
+}
+async function getFreshMarketAnalysis(_force = false, _includeNews = false): Promise<PythonAnalysisOutput> {
+  return refreshStockSnapshot();
+}
+function equityResearchPayload() {
+  return {marketScan: stockMarketCache.snapshot().marketScan, companyResearch:equityResearchWorker.snapshot()};
 }
 
 function isHighVolatilityMarket(
@@ -795,7 +671,7 @@ function isHighVolatilityMarket(
 }
 
 function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
-  const shortlist = market.shortlistCandidates || market.intradaySignals || [];
+  const shortlist = regularEquityOpen() ? (market.shortlistCandidates || market.intradaySignals || []) : [];
   const quantRejects = market.quantRejections || [];
   const totalScanned = market.totalScanned || market.quotes.length;
   const brief = cachedBrief;
@@ -1370,7 +1246,9 @@ async function runBackgroundResearchPipeline(forceMarket = false, manualTrigger 
   researchInFlight = (async () => {
     try {
       const market = await getFreshMarketAnalysis(forceMarket, true);
-      const newsToUse = (market.marketNews && market.marketNews.length > 0) ? market.marketNews : cachedNews;
+      const evidence = equityResearchWorker.snapshot();
+      if (!market.quotes.length && !evidence.news.length && !evidence.watch.length) { cachedBriefError = "Waiting for verified market and company evidence"; return; }
+      const newsToUse = [...evidence.news, ...evidence.watch.map(w=>({title:`${w.symbol}: revenue YoY ${w.revenue ? w.revenue.changePct.toFixed(1)+'% ('+w.revenue.latest.period+')' : 'unavailable'}, net income YoY ${w.profit ? w.profit.changePct.toFixed(1)+'% ('+w.profit.latest.period+')' : 'unavailable'} (${w.bias}; research only)`,uri:w.uri,source:w.source,publishedAt:w.checkedAt}))].slice(0,65);
       const shortlist = market.shortlistCandidates || market.intradaySignals || [];
       const lockedTodaySet = new Set(
         getLockedSignalsForScope('intraday_aplus').map((x) => x.symbol)
@@ -1907,9 +1785,7 @@ interface PaperMarketLookupItem {
 
 async function ensurePaperMarketCaches(): Promise<Map<string, PaperMarketLookupItem>> {
   const tasks: Promise<unknown>[] = [];
-  if (!cachedMarket) {
-    tasks.push(getFreshMarketAnalysis(false, false).catch(() => null));
-  }
+  tasks.push(getFreshMarketAnalysis(false, false).catch(() => null));
   if (!cachedIndices) {
     tasks.push(getFreshIndicesAnalysis(false).catch(() => null));
   }
@@ -2344,7 +2220,7 @@ async function startServer() {
 
   // Market & Signal Dashboard routes
   app.get('/api/market/nifty500-watch', requireAuth, (_req, res) => {
-    res.json(nifty500Worker.snapshot());
+    res.json(equityResearchPayload());
   });
 
   app.get('/api/market/dashboard', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -2357,11 +2233,9 @@ async function startServer() {
       if (!cachedMsc && !mscInFlight) {
         void getFreshMscAnalysis(false).catch(() => undefined);
       }
-      if ((!cachedBrief || !reviewIsFresh()) && !researchInFlight && Date.now() >= geminiCooldownUntil) {
-        void runBackgroundResearchPipeline(false, false);
-      }
+      // Dedicated server timers own research; dashboard reads do not trigger provider requests.
       const filtered = buildQualityFilteredMarketView(market);
-      const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, market.quotes);
+      const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, regularEquityOpen() ? market.quotes : []);
       const signalTrackRecord = syncSignalTrackRecord({
         ...market,
         intradaySignals: filtered.intradaySignals,
@@ -2370,11 +2244,12 @@ async function startServer() {
       res.json({
         generatedAt: market.generatedAt,
         dataSource: market.dataSource,
-        marketClosed: !getIndianMarketSessionStatus().isOpen,
+        marketClosed: !regularEquityOpen(),
         vixRegime: market.vixRegime,
         sectorRotation: market.sectorRotation || [],
         signalTrackRecord,
         indices: market.indices || [],
+        ...equityResearchPayload(),
         marketNews: cachedNews,
         quotes: market.quotes,
         intradaySignals: filtered.intradaySignals,
@@ -2396,7 +2271,7 @@ async function startServer() {
     try {
       const market = await getFreshMarketAnalysis(false, false);
       const filtered = buildQualityFilteredMarketView(market);
-      const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, market.quotes);
+      const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, regularEquityOpen() ? market.quotes : []);
       const signalTrackRecord = syncSignalTrackRecord({
         ...market,
         intradaySignals: filtered.intradaySignals,
@@ -2404,11 +2279,12 @@ async function startServer() {
       res.json({
         generatedAt: market.generatedAt,
         dataSource: market.dataSource,
-        marketClosed: !getIndianMarketSessionStatus().isOpen,
+        marketClosed: !regularEquityOpen(),
         vixRegime: market.vixRegime,
         sectorRotation: market.sectorRotation || [],
         signalTrackRecord,
         indices: market.indices || [],
+        ...equityResearchPayload(),
         marketNews: cachedNews,
         quotes: market.quotes,
         intradaySignals: filtered.intradaySignals,
@@ -2456,9 +2332,6 @@ async function startServer() {
         })),
       };
       res.write(`event: tick\ndata: ${JSON.stringify(initPayload)}\n\n`);
-      if (!session.isOpen) {
-        lastClosedStreamBroadcastKey = session.lastCloseKey;
-      }
     } else {
       void pumpLiveTickers();
     }
@@ -2479,10 +2352,10 @@ async function startServer() {
 
   app.post('/api/market/refresh-research', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      await runBackgroundResearchPipeline(true, true);
+      void runBackgroundResearchPipeline(true, true);
       const market = await getFreshMarketAnalysis(false, false);
       const filtered = buildQualityFilteredMarketView(market);
-      const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, market.quotes);
+      const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, regularEquityOpen() ? market.quotes : []);
       const signalTrackRecord = syncSignalTrackRecord({
         ...market,
         intradaySignals: filtered.intradaySignals,
@@ -2494,6 +2367,7 @@ async function startServer() {
         sectorRotation: market.sectorRotation || [],
         signalTrackRecord,
         indices: market.indices || [],
+        ...equityResearchPayload(),
         marketNews: cachedNews,
         quotes: market.quotes,
         intradaySignals: filtered.intradaySignals,
@@ -2513,10 +2387,10 @@ async function startServer() {
 
   app.post('/api/market/refresh-opportunities', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      await runBackgroundResearchPipeline(true, true);
+      void runBackgroundResearchPipeline(true, true);
       const market = await getFreshMarketAnalysis(false, false);
       const filtered = buildQualityFilteredMarketView(market);
-      const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, market.quotes);
+      const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, regularEquityOpen() ? market.quotes : []);
       const signalTrackRecord = syncSignalTrackRecord({
         ...market,
         intradaySignals: filtered.intradaySignals,
@@ -2528,6 +2402,7 @@ async function startServer() {
         sectorRotation: market.sectorRotation || [],
         signalTrackRecord,
         indices: market.indices || [],
+        ...equityResearchPayload(),
         marketNews: cachedNews,
         quotes: market.quotes,
         intradaySignals: filtered.intradaySignals,
@@ -4012,7 +3887,8 @@ async function startServer() {
     console.log(`SignalDesk server running on http://${HOST}:${PORT}`);
     // Warm up background Python + Gemini research pipeline for immediate morning dashboard readiness
     void runBackgroundResearchPipeline(false);
-    startNifty500Worker();
+    startStockMarketWorker();
+    startEquityResearchWorker();
     // Periodic background refresh every 15 minutes
     setInterval(() => {
       void runBackgroundResearchPipeline(true);
