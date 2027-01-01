@@ -2348,6 +2348,11 @@ def select_qualified_shortlist(analyzed, locked_inputs, vix_regime=None):
 
 
 def handle_fetch_and_analyze(payload):
+    from nifty500_universe import load_universe
+    csv_path = os.environ.get("NIFTY500_CSV_PATH")
+    if not csv_path:
+        return {"ok": False, "error": "NIFTY500_CSV_PATH is not configured"}
+    universe = load_universe(csv_path, WATCHLIST)
     brokers = payload.get("brokers") or {}
     alerts = payload.get("alerts") or []
     open_signals = payload.get("openSignals") or []
@@ -2381,11 +2386,13 @@ def handle_fetch_and_analyze(payload):
             daily_data = None
             hit = False
 
-        if not intraday_data:
-            intraday_data = generate_deterministic_candles(item, count=48, mode="intraday")
+        if not intraday_data or not daily_data:
+            return None, False
+        from nifty500_scan import valid_ohlcv
+        if not valid_ohlcv(intraday_data["candles"]) or not valid_ohlcv(daily_data["candles"]):
+            return None, False
         hourly_data = aggregate_hourly_candles(intraday_data["candles"])
-        if not daily_data:
-            daily_data = generate_deterministic_candles(item, count=60, mode="daily")
+        item = dict(item, basePrice=intraday_data["ltp"])
 
         bq = broker_quotes.get(sym) if broker_quote_exists(broker_quotes, sym) else None
         return analyze_stock(
@@ -2400,14 +2407,14 @@ def handle_fetch_and_analyze(payload):
 
     include_news = bool(payload.get("includeNews", False))
 
-    with ThreadPoolExecutor(max_workers=28) as pool:
-        stock_fut = pool.map(process_item, WATCHLIST)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        stock_fut = pool.map(process_item, universe.instruments)
         idx_fut = pool.map(fetch_index_snapshot, INDICES)
         news_list = fetch_market_news() if include_news else []
         results = list(stock_fut)
         indices_list = list(idx_fut)
 
-    analyzed = [r[0] for r in results]
+    analyzed = [r[0] for r in results if r[0] is not None]
     yahoo_hits = sum(1 for r in results if r[1])
 
     if not broker_quotes and yahoo_hits >= 4:
@@ -2459,6 +2466,8 @@ def handle_fetch_and_analyze(payload):
         analyzed, payload.get("lockedSignals") or [], vix_regime=vix_regime
     )
 
+    if not is_indian_equity_market_open():
+        shortlist_candidates = []
     top_intraday = shortlist_candidates
 
     # Select top 6 long-term accumulation candidates
