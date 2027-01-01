@@ -3571,6 +3571,31 @@ def handle_instrument_detail(payload):
     }
 
 
+def handle_nifty500_scan(payload):
+    """Separate watch-only scan. Does not create signals or update trade history."""
+    from nifty500_universe import load_universe
+    from nifty500_scan import scan_nifty500_batch
+
+    csv_path = os.environ.get("NIFTY500_CSV_PATH")
+    if not csv_path:
+        return {"ok": False, "error": "NIFTY500_CSV_PATH is not configured"}
+    universe = load_universe(csv_path, WATCHLIST)
+    now = datetime.now(tz=IST)
+    vix = fetch_india_vix()
+
+    def analyze(item, intraday, daily):
+        return analyze_stock(
+            item, intraday, aggregate_hourly_candles(intraday["candles"]),
+            daily, vix, None, None
+        )
+
+    result = scan_nifty500_batch(
+        universe, int(payload.get("batchIndex", 0)),
+        fetch_yahoo_candles, analyze, now=now,
+    )
+    return {"ok": True, **result, "vixRegime": vix}
+
+
 def main():
     try:
         raw = sys.stdin.read()
@@ -3578,6 +3603,8 @@ def main():
         cmd = payload.get("command", "fetch_and_analyze")
         if cmd == "fetch_and_analyze":
             out = handle_fetch_and_analyze(payload)
+        elif cmd == "scan_nifty500_batch":
+            out = handle_nifty500_scan(payload)
         elif cmd == "fetch_live_tickers":
             out = handle_live_tickers(payload)
         elif cmd == "fetch_msc_and_analyze":
