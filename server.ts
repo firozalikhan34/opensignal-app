@@ -30,6 +30,7 @@ import {
   validateSmtpHost,
 } from './server/mailer.ts';
 import { runPythonEngine } from './server/pythonBridge.ts';
+import { nifty500Worker, startNifty500Worker } from './server/nifty500Worker.ts';
 import {
   hashPassword,
   maskSecret,
@@ -2329,6 +2330,10 @@ async function startServer() {
   });
 
   // Market & Signal Dashboard routes
+  app.get('/api/market/nifty500-watch', requireAuth, (_req, res) => {
+    res.json(nifty500Worker.snapshot());
+  });
+
   app.get('/api/market/dashboard', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       // Serve the Stocks dashboard immediately without blocking on Indices, Commodities, or Gemini AI.
@@ -3994,6 +3999,7 @@ async function startServer() {
     console.log(`SignalDesk server running on http://${HOST}:${PORT}`);
     // Warm up background Python + Gemini research pipeline for immediate morning dashboard readiness
     void runBackgroundResearchPipeline(false);
+    startNifty500Worker();
     // Periodic background refresh every 15 minutes
     setInterval(() => {
       void runBackgroundResearchPipeline(true);

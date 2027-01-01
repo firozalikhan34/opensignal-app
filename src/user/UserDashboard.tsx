@@ -46,6 +46,7 @@ import { AlertsPanel } from './AlertsPanel';
 import { IndicesPanel } from './IndicesPanel';
 import { LongTermPanel } from './LongTermPanel';
 import { MarketWatchPanel } from './MarketWatchPanel';
+import { Nifty500WatchPanel } from './Nifty500WatchPanel';
 import { MscPanel } from './MscPanel';
 import { PaperTradingPanel } from './PaperTradingPanel';
 import { TargetHitsPanel } from './TargetHitsPanel';
@@ -1563,6 +1564,8 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                     </div>
                   )}
                 </section>
+
+                <Nifty500WatchPanel />
 
                 {/* Morning Research Brief Summary (below Top Intraday Opportunities) */}
                 <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-4">
