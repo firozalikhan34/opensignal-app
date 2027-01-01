@@ -32,6 +32,20 @@ class UniverseTests(unittest.TestCase):
         self.assertEqual(u.instruments[0]['angelToken'], '0')
         self.assertEqual(u.instruments[0]['upstoxKey'], 'NSE_EQ|IN0000000000')
 
+    def test_official_reit_series_is_retained_but_not_intraday_eligible(self):
+        self.fixture()
+        with self.path.open() as stream:
+            rows = list(csv.reader(stream))
+        rows[-1] = ['Bagmane Prime Office REIT', 'Realty', 'BAGMANE', 'RR', 'INE2OVN25015']
+        with self.path.open('w', newline='') as stream:
+            csv.writer(stream).writerows(rows)
+        universe = load_universe(self.path, self.legacy)
+        self.assertEqual(len(universe.instruments), 500)
+        reit = next(row for row in universe.instruments if row['symbol'] == 'BAGMANE')
+        self.assertEqual(reit['series'], 'RR')
+        self.assertFalse(reit['intradayEligible'])
+        self.assertEqual(sum(row['intradayEligible'] for row in universe.instruments), 499)
+
     def test_complete_cycle_without_duplicates(self):
         self.fixture()
         u = load_universe(self.path, self.legacy)

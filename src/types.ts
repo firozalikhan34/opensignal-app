@@ -127,6 +127,7 @@ export interface IntradaySignal {
   invalidationRule?: string;
   generatedAt?: string;
   signalTimeIST?: string;
+  candleAt?: string;
   technicalReasons: string[];
   chartBars: ChartBar[];
 }
@@ -360,7 +361,11 @@ export interface IndicesDashboardPayload {
   researchRunning?: boolean;
 }
 
+export type SignalAvailability = 'READY' | 'WAITING' | 'UNAVAILABLE' | 'MARKET_CLOSED';
+
 export interface DashboardPayload {
+  marketClosed?: boolean;
+  signalAvailability?: SignalAvailability;
   generatedAt: string;
   dataSource: string;
   vixRegime?: VixRegime;
@@ -418,6 +423,7 @@ export interface AdminOverview {
   dataSource: string;
   lastResearchAt: string | null;
   geminiStatus: string;
+  equityEngine?: { marketScan: {status:string; attempted:number; analyzed:number; universeSize:number; batchesCovered:number; lastScanAt:string|null; error:string|null}; companyResearch: {status:string; companiesChecked:number; fundamentalsAvailable:number; newsAvailable:number; lastRun:string|null; error:string|null} };
   researchLog: Array<{
     id: string;
     timestamp: string;

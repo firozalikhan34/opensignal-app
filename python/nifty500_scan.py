@@ -41,6 +41,8 @@ def scan_nifty500_batch(universe, batch_index, fetch_candles, analyze, *, now=No
 
     def process(item):
         symbol = item['symbol']
+        if not item.get('intradayEligible', item.get('series','EQ') == 'EQ'):
+            return 'NON_EQ_RESEARCH_ONLY', None
         try:
             intraday = fetch_candles(symbol, interval='15m', range_str='5d')
             daily = fetch_candles(symbol, interval='1d', range_str='3mo')

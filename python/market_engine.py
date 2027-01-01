@@ -2392,6 +2392,9 @@ def handle_fetch_and_analyze(payload):
     vix_regime = fetch_india_vix(require_fresh=market_open)
 
     def process_item(item):
+        # Non-EQ series remain in company research, not cash equity calls.
+        if not item.get("intradayEligible", False):
+            return None, False
         sym = item["symbol"]
         intraday_data = None
         daily_data = None
@@ -2517,7 +2520,7 @@ def handle_fetch_and_analyze(payload):
         "ok": True,
         "marketOpen": equity_open,
         "generatedAt": scan_time.isoformat(),
-        "batchIndex": batch_index, "batchCount": len(batches), "universeSize": len(universe.instruments), "attempted": len(instruments),
+        "batchIndex": batch_index, "batchCount": len(batches), "universeSize": len(universe.instruments), "attempted": len(instruments), "researchOnly": sum(not i["intradayEligible"] for i in instruments),
         "dataSource": data_source,
         "vixRegime": vix_regime,
         "sectorRotation": sector_rotation,

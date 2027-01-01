@@ -25,6 +25,14 @@ class ResearchTests(unittest.TestCase):
   row=lambda title,date:f'<item><title>{title}</title><link>https://news.google.com/a</link><source>Publisher</source><pubDate>{date}</pubDate></item>'
   body='<rss><channel>'+row('Fresh','Fri, 01 Jan 2027 09:00:00 GMT')+row('Fresh','Fri, 01 Jan 2027 09:00:00 GMT')+row('Future','Sun, 03 Jan 2027 09:00:00 GMT')+'</channel></rss>'
   self.assertEqual(len(company_news({'name':'Example Ltd','symbol':'EX'},NOW,read=lambda _:body.encode())),1)
+ def test_reit_does_not_break_research_or_enter_equity_pipeline(self):
+  with self.path.open() as f: rows=list(csv.reader(f))
+  rows[1]=['Bagmane Prime Office REIT','Realty','BAGMANE','RR','INE2OVN25015']
+  with self.path.open('w',newline='') as f: csv.writer(f).writerows(rows)
+  r=research_batch(self.path,0,[],now=NOW,news=lambda item,now:[],fundamentals=lambda item,now:{})
+  self.assertIn('BAGMANE',[row['symbol'] for row in r['rows']])
+  with patch.dict('os.environ',{'NIFTY500_CSV_PATH':str(self.path)}),patch.object(market_engine,'fetch_yahoo_candles',return_value=None) as fetch,patch.object(market_engine,'fetch_india_vix',return_value={'source':'Baseline VIX'}),patch.object(market_engine,'fetch_index_snapshot',return_value=None):
+   r=market_engine.handle_fetch_and_analyze({'batchIndex':0});self.assertTrue(r['ok']);self.assertEqual(r['attempted'],50);self.assertEqual(r['researchOnly'],1);self.assertEqual(fetch.call_count,98)
  def test_market_batch_bounds_failure_no_synthetic(self):
   with patch.dict('os.environ',{'NIFTY500_CSV_PATH':str(self.path)}),patch.object(market_engine,'fetch_yahoo_candles',return_value=None) as fetch,patch.object(market_engine,'fetch_india_vix',return_value={'source':'Baseline VIX'}),patch.object(market_engine,'fetch_index_snapshot',return_value=None):
    r=market_engine.handle_fetch_and_analyze({'batchIndex':1});self.assertTrue(r['ok']);self.assertEqual(r['attempted'],50);self.assertEqual(fetch.call_count,100);self.assertEqual(r['quotes'],[]);self.assertEqual(r['intradaySignals'],[])

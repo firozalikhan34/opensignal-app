@@ -1,0 +1,13 @@
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { Nifty500WatchPanel, visibleQualifiedSignals } from '../src/user/Nifty500WatchPanel.tsx';
+import type { IntradaySignal } from '../src/types.ts';
+import { getIndianMarketSessionStatus } from '../src/lib/marketHours.ts';
+const s={symbol:'EXAMPLE',name:'Example fixture',direction:'BUY',entryPrice:100,targetPrice1:110,targetPrice2:120,stopLoss:95,ltp:101,candleAt:new Date().toISOString(),riskRewardRatio:'1 : 2'} as IntradaySignal;
+const props={signals:[s],marketClosed:false,availability:'READY' as const,onHistory:()=>{},onRefresh:async()=>{},onPaperTrade:()=>{},onAlert:()=>{}};
+test('qualified entries contain clear prices, actions and no scanner internals',()=>{const html=renderToStaticMarkup(<Nifty500WatchPanel {...props}/>);for(const label of ['EXAMPLE','Entry price','Target 1','Target 2','Stop loss','Paper trade','Set alert','Results history'])assert.match(html,new RegExp(label));for(const label of ['Nifty 500','batches','Companies checked','fundamentals','Opportunity Watch','researchStatus'])assert.doesNotMatch(html,new RegExp(label,'i'));});
+test('closed/waiting/unavailable states never display stale entries or raw diagnostic text',()=>{const closed=renderToStaticMarkup(<Nifty500WatchPanel {...props} marketClosed/>);assert.match(closed,/Market is closed/);assert.doesNotMatch(closed,/EXAMPLE/);const error=renderToStaticMarkup(<Nifty500WatchPanel {...props} availability="UNAVAILABLE"/>);assert.match(error,/Market information unavailable/);assert.doesNotMatch(error,/EXAMPLE|BAGMANE|DEGRADED/)});
+test('only valid, fresh, unresolved and unique qualified entries are rendered',()=>{const now=Date.now();assert.equal(visibleQualifiedSignals([s,s,{...s,symbol:'OLD',candleAt:new Date(now-36*60000).toISOString()},{...s,symbol:'HIT',ltp:111},{...s,symbol:'STOP',ltp:94},{...s,symbol:'BAD',stopLoss:105}],false,'READY',now).length,1);assert.deepEqual(visibleQualifiedSignals([s],true,'READY',now),[])});
+test('regular session boundaries are 09:15 and 15:30 IST',()=>{for(const [time,live] of [['09:14',false],['09:15',true],['15:29',true],['15:30',false]] as const)assert.equal(getIndianMarketSessionStatus(new Date(`2027-01-04T${time}:00+05:30`)).isLive,live)});

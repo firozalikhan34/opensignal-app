@@ -115,6 +115,18 @@ export const ResearchControl: React.FC = () => {
             </div>
           </div>
 
+          {overview.equityEngine && <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
+            <h3 className="font-semibold">Equity engine diagnostics (admin only)</h3>
+            <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-sm">
+              <div>Market coverage <strong>{overview.equityEngine.marketScan.analyzed}/{overview.equityEngine.marketScan.universeSize}</strong></div>
+              <div>Market batches <strong>{overview.equityEngine.marketScan.batchesCovered}/10</strong></div>
+              <div>Company research <strong>{overview.equityEngine.companyResearch.companiesChecked}/500</strong></div>
+              <div>Reported fundamentals <strong>{overview.equityEngine.companyResearch.fundamentalsAvailable}/500</strong></div>
+            </div>
+            <p className="text-xs text-slate-500">Market {overview.equityEngine.marketScan.status} · Research {overview.equityEngine.companyResearch.status} · Last research {overview.equityEngine.companyResearch.lastRun || 'Not yet'}</p>
+            {[overview.equityEngine.marketScan.error,overview.equityEngine.companyResearch.error].filter(Boolean).map((message,index)=><p key={index} className="text-sm text-amber-600">{message}</p>)}
+          </section>}
+
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800">
               <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">

@@ -7,6 +7,7 @@ an official 500-stock universe or invent constituents.
 from __future__ import annotations
 
 import csv
+import re
 from dataclasses import dataclass
 from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
@@ -42,13 +43,17 @@ def load_universe(csv_path: str | Path, legacy: Iterable[Mapping] = ()) -> Unive
                 return (row.get(headers[key]) or '').strip()
             symbol = get('symbol').upper()
             isin = get('isin code').upper()
-            if not symbol or not get('company name') or not get('industry') or get('series').upper() != 'EQ' or len(isin) != 12 or not isin.startswith('IN') or not isin.isalnum():
+            series = get('series').upper()
+            # NSE expanded equity index eligibility to listed REIT units in 2026.
+            # Retain legitimate constituent series for research; only EQ feeds
+            # are eligible for the existing cash-equity intraday strategy.
+            if not symbol or not get('company name') or not get('industry') or not re.fullmatch(r'[A-Z0-9]{1,3}', series) or len(isin) != 12 or not isin.startswith('IN') or not isin.isalnum():
                 raise ValueError(f'Invalid equity constituent: {symbol!r}')
             if symbol in instruments:
                 raise ValueError(f'Duplicate constituent: {symbol}')
             item = dict(legacy_map.get(symbol, {}))
             item.update(symbol=symbol, name=get('company name'), sector=get('industry'),
-                        upstoxKey=f'NSE_EQ|{isin}', isin=isin, legacy=symbol in legacy_map)
+                        upstoxKey=f'NSE_EQ|{isin}', isin=isin, series=series, intradayEligible=series == 'EQ', legacy=symbol in legacy_map)
             instruments[symbol] = item
     if len(instruments) != 500:
         raise ValueError(f'Expected 500 unique constituents, received {len(instruments)}')

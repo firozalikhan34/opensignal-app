@@ -62,7 +62,7 @@ export function getIndianMarketSessionStatus(now = new Date()): MarketSessionSta
     };
   }
 
-  if (mins >= 15 * 60 + 40) {
+  if (mins >= 15 * 60 + 30) {
     return {
       isLive: false,
       isMcxOpen: mins < 23 * 60 + 30,
@@ -72,13 +72,13 @@ export function getIndianMarketSessionStatus(now = new Date()): MarketSessionSta
       weekdayIST,
       istDateLabel,
       istTimeLabel,
-      title: 'Market Closed · Settled at 15:40 IST',
+      title: 'Market Closed',
       message:
-        'NSE & BSE regular trading closed at 15:30 IST and settled at 15:40 IST. Live equity and index ticks are paused until 09:15 IST on the next trading day.',
+        'NSE & BSE regular trading closed at 15:30 IST. Live equity and index ticks are paused until 09:15 IST on the next trading day.',
     };
   }
 
-  if (mins < 9 * 60) {
+  if (mins < 9 * 60 + 15) {
     return {
       isLive: false,
       isMcxOpen: false,
@@ -90,7 +90,7 @@ export function getIndianMarketSessionStatus(now = new Date()): MarketSessionSta
       istTimeLabel,
       title: 'Pre-Market · Session Opens at 09:15 IST',
       message:
-        'Showing settled closing prices from the previous session. Live market ticks start at 09:00 IST.',
+        'Showing settled closing prices from the previous session. New intraday entries can appear after 09:15 IST.',
     };
   }
 

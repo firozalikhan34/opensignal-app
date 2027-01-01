@@ -659,6 +659,11 @@ async function getFreshMarketAnalysis(_force = false, _includeNews = false): Pro
 function equityResearchPayload() {
   return {marketScan: stockMarketCache.snapshot().marketScan, companyResearch:equityResearchWorker.snapshot()};
 }
+function publicEquityStatus() {
+  const scan = stockMarketCache.snapshot().marketScan;
+  const signalAvailability = !scan.marketOpen ? 'MARKET_CLOSED' : scan.analyzed > 0 ? 'READY' : scan.status === 'DEGRADED' || scan.status === 'NOT_CONFIGURED' ? 'UNAVAILABLE' : 'WAITING';
+  return {marketClosed: !scan.marketOpen, signalAvailability};
+}
 
 function isHighVolatilityMarket(
   vixRegime?: { value?: number; changePct?: number; regime?: string } | null
@@ -2220,7 +2225,7 @@ async function startServer() {
 
   // Market & Signal Dashboard routes
   app.get('/api/market/nifty500-watch', requireAuth, (_req, res) => {
-    res.json(equityResearchPayload());
+    res.json(publicEquityStatus());
   });
 
   app.get('/api/market/dashboard', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -2244,26 +2249,24 @@ async function startServer() {
       res.json({
         generatedAt: market.generatedAt,
         dataSource: market.dataSource,
-        marketClosed: !regularEquityOpen(),
         vixRegime: market.vixRegime,
         sectorRotation: market.sectorRotation || [],
         signalTrackRecord,
         indices: market.indices || [],
-        ...equityResearchPayload(),
-        marketNews: cachedNews,
+        ...publicEquityStatus(),
+        marketNews: [],
         quotes: market.quotes,
         intradaySignals: filtered.intradaySignals,
-        rejectedSetups: filtered.rejectedSetups,
-        committeeSummary: filtered.committeeSummary,
+        rejectedSetups: [],
         longTermPicks: market.longTermPicks,
-        morningBrief: cachedBrief,
-        briefError: cachedBriefError,
+        morningBrief: cachedBrief ? {longTermThemes: cachedBrief.longTermThemes} : null,
+        briefError: null,
         researchRunning: Boolean(researchInFlight),
         alerts,
         newlyTriggered,
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load market dashboard' });
+      res.status(500).json({ error: 'Market information temporarily unavailable' });
     }
   });
 
@@ -2279,25 +2282,23 @@ async function startServer() {
       res.json({
         generatedAt: market.generatedAt,
         dataSource: market.dataSource,
-        marketClosed: !regularEquityOpen(),
         vixRegime: market.vixRegime,
         sectorRotation: market.sectorRotation || [],
         signalTrackRecord,
         indices: market.indices || [],
-        ...equityResearchPayload(),
-        marketNews: cachedNews,
+        ...publicEquityStatus(),
+        marketNews: [],
         quotes: market.quotes,
         intradaySignals: filtered.intradaySignals,
-        rejectedSetups: filtered.rejectedSetups,
-        committeeSummary: filtered.committeeSummary,
-        morningBrief: cachedBrief,
-        briefError: cachedBriefError,
+        rejectedSetups: [],
+        morningBrief: cachedBrief ? {longTermThemes: cachedBrief.longTermThemes} : null,
+        briefError: null,
         researchRunning: Boolean(researchInFlight),
         alerts,
         newlyTriggered,
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Tick update failed' });
+      res.status(500).json({ error: 'Market information temporarily unavailable' });
     }
   });
 
@@ -2352,7 +2353,6 @@ async function startServer() {
 
   app.post('/api/market/refresh-research', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      void runBackgroundResearchPipeline(true, true);
       const market = await getFreshMarketAnalysis(false, false);
       const filtered = buildQualityFilteredMarketView(market);
       const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, regularEquityOpen() ? market.quotes : []);
@@ -2367,27 +2367,25 @@ async function startServer() {
         sectorRotation: market.sectorRotation || [],
         signalTrackRecord,
         indices: market.indices || [],
-        ...equityResearchPayload(),
-        marketNews: cachedNews,
+        ...publicEquityStatus(),
+        marketNews: [],
         quotes: market.quotes,
         intradaySignals: filtered.intradaySignals,
-        rejectedSetups: filtered.rejectedSetups,
-        committeeSummary: filtered.committeeSummary,
+        rejectedSetups: [],
         longTermPicks: market.longTermPicks,
-        morningBrief: cachedBrief,
-        briefError: cachedBriefError,
+        morningBrief: cachedBrief ? {longTermThemes: cachedBrief.longTermThemes} : null,
+        briefError: null,
         researchRunning: Boolean(researchInFlight),
         alerts,
         newlyTriggered,
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to refresh research' });
+      res.status(500).json({ error: 'Market information temporarily unavailable' });
     }
   });
 
   app.post('/api/market/refresh-opportunities', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      void runBackgroundResearchPipeline(true, true);
       const market = await getFreshMarketAnalysis(false, false);
       const filtered = buildQualityFilteredMarketView(market);
       const { alerts, newlyTriggered } = await evaluateUserAlerts(req.authUser!.id, regularEquityOpen() ? market.quotes : []);
@@ -2402,22 +2400,21 @@ async function startServer() {
         sectorRotation: market.sectorRotation || [],
         signalTrackRecord,
         indices: market.indices || [],
-        ...equityResearchPayload(),
-        marketNews: cachedNews,
+        ...publicEquityStatus(),
+        marketNews: [],
         quotes: market.quotes,
         intradaySignals: filtered.intradaySignals,
-        rejectedSetups: filtered.rejectedSetups,
-        committeeSummary: filtered.committeeSummary,
+        rejectedSetups: [],
         longTermPicks: market.longTermPicks,
-        morningBrief: cachedBrief,
-        briefError: cachedBriefError,
+        morningBrief: cachedBrief ? {longTermThemes: cachedBrief.longTermThemes} : null,
+        briefError: null,
         researchRunning: Boolean(researchInFlight),
         alerts,
         newlyTriggered,
       });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to refresh intraday opportunities',
+        error: 'Market information temporarily unavailable',
       });
     }
   });
@@ -3425,6 +3422,7 @@ async function startServer() {
       dataSource: cachedMarket?.dataSource || 'Pending initialization',
       lastResearchAt: cachedBrief?.generatedAt || cachedMarket?.generatedAt || null,
       geminiStatus: cachedBrief ? 'connected' : cachedBriefError || 'pending',
+      equityEngine: equityResearchPayload(),
       researchLog: store.researchLog,
     });
   });

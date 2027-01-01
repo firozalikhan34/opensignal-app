@@ -122,7 +122,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       }
       handleIncomingTriggered(res.newlyTriggered || []);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load market data');
+      setError('Market information is temporarily unavailable. Please retry.');
     } finally {
       setLoading(false);
     }
@@ -135,15 +135,13 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   // Live marketplace price & indicator alert polling every 5 seconds (paused when market closed & research idle)
   useEffect(() => {
     const timer = setInterval(async () => {
-      const session = getIndianMarketWeekendStatus();
-      if (!session.isLive && !data?.researchRunning) {
-        return;
-      }
       try {
         const ticks = await apiRequest<
           Pick<
             DashboardPayload,
             | 'generatedAt'
+            | 'marketClosed'
+            | 'signalAvailability'
             | 'dataSource'
             | 'vixRegime'
             | 'sectorRotation'
@@ -166,6 +164,8 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
             ? {
                 ...prev,
                 generatedAt: ticks.generatedAt || prev.generatedAt,
+                marketClosed: ticks.marketClosed ?? prev.marketClosed,
+                signalAvailability: ticks.signalAvailability ?? prev.signalAvailability,
                 dataSource: ticks.dataSource || prev.dataSource,
                 vixRegime: ticks.vixRegime ?? prev.vixRegime,
                 sectorRotation: ticks.sectorRotation?.length
@@ -191,7 +191,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
         );
         handleIncomingTriggered(ticks.newlyTriggered || []);
       } catch {
-        // Keep prior state during transient polling hiccup
+        setData(prev => prev ? {...prev, intradaySignals: [], signalAvailability: 'UNAVAILABLE'} : prev);
       }
     }, 5000);
     return () => clearInterval(timer);
@@ -573,7 +573,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               })}
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0 hidden lg:block">
-              {data.dataSource} · {marketWeekendStatus.isMarketClosed ? 'Settled' : 'Updated'}{' '}
+              {activeTab === 'intraday' ? 'Stocks' : data.dataSource} · {marketWeekendStatus.isMarketClosed ? 'Market closed' : 'Updated'}{' '}
               {new Date(data.generatedAt).toLocaleTimeString('en-IN', {
                 timeZone: 'Asia/Kolkata',
                 hour: '2-digit',
@@ -616,7 +616,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       )}
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
-        {marketWeekendStatus.isMarketClosed && !weekendBannerDismissed && (
+        {activeTab !== 'intraday' && marketWeekendStatus.isMarketClosed && !weekendBannerDismissed && (
           <div
             role="status"
             className="flex items-start justify-between gap-3 px-4 py-3.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/80 rounded-xl text-amber-950 dark:text-amber-100"
@@ -670,523 +670,15 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
         ) : data ? (
           <>
             {activeTab === 'intraday' && (
-              <div className="space-y-6">
-                {/* Live Benchmark Index Cards: NIFTY 50, SENSEX, BANK NIFTY */}
-                {data.indices && data.indices.length > 0 && (
-                  <section aria-label="Live Benchmark Indices" className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                    {data.indices.map((idx) => {
-                      const isUp = idx.change >= 0;
-                      const pts = idx.sparkline || [];
-                      const minS = pts.length ? Math.min(...pts) : idx.ltp;
-                      const maxS = pts.length ? Math.max(...pts) : idx.ltp;
-                      const spanS = Math.max(maxS - minS, 0.01);
-                      const coords = pts.map((val, i) => {
-                        const x = pts.length > 1 ? (i / (pts.length - 1)) * 108 : 54;
-                        const y = 34 - ((val - minS) / spanS) * 28;
-                        return { x, y };
-                      });
-                      const poly = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
-                      const areaPath =
-                        coords.length > 1
-                          ? `M ${coords[0].x.toFixed(1)},36 L ${coords
-                              .map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`)
-                              .join(' L ')} L ${coords[coords.length - 1].x.toFixed(1)},36 Z`
-                          : '';
-                      const lastPt = coords[coords.length - 1];
-
-                      // Recent sparkline slope + session % change for momentum classification
-                      const recentDelta =
-                        pts.length >= 6 ? pts[pts.length - 1] - pts[pts.length - 6] : idx.change;
-                      const momentum =
-                        idx.changePct >= 0.75 && recentDelta >= 0
-                          ? { label: 'Strong Uptrend', tone: 'up' as const }
-                          : idx.changePct >= 0.15
-                          ? { label: 'Bullish Drift', tone: 'up' as const }
-                          : idx.changePct <= -0.75 && recentDelta <= 0
-                          ? { label: 'Strong Downtrend', tone: 'down' as const }
-                          : idx.changePct <= -0.15
-                          ? { label: 'Bearish Drift', tone: 'down' as const }
-                          : { label: 'Range-Bound', tone: 'flat' as const };
-
-                      const daySpan = Math.max(idx.high - idx.low, 0.01);
-                      const rangePosPct = Math.max(
-                        0,
-                        Math.min(100, ((idx.ltp - idx.low) / daySpan) * 100)
-                      );
-                      const gradId = `idx-grad-${idx.symbol}`;
-                      const strokeColor =
-                        momentum.tone === 'flat'
-                          ? isDark
-                            ? '#94A3B8'
-                            : '#64748B'
-                          : isUp
-                          ? isDark
-                            ? '#10B981'
-                            : '#059669'
-                          : isDark
-                          ? '#F87171'
-                          : '#DC2626';
-
-                      return (
-                        <div
-                          key={idx.symbol}
-                          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 flex items-center justify-between gap-4"
-                        >
-                          <div className="min-w-0 space-y-1.5">
-                            <div className="flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
-                              <span className="font-display font-semibold text-slate-800 dark:text-slate-200">
-                                {idx.label}
-                              </span>
-                              <span>· {idx.exchange}</span>
-                            </div>
-                            <div className="text-2xl font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
-                              {idx.ltp.toLocaleString('en-IN', {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 2,
-                              })}
-                            </div>
-                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs font-mono font-semibold tabular-nums">
-                              <span
-                                className={`inline-flex items-center gap-1 ${
-                                  isUp
-                                    ? 'text-emerald-700 dark:text-emerald-400'
-                                    : 'text-red-600 dark:text-red-400'
-                                }`}
-                              >
-                                {isUp ? (
-                                  <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
-                                ) : (
-                                  <ArrowDownRight className="w-3.5 h-3.5 shrink-0" />
-                                )}
-                                {isUp ? '+' : ''}
-                                {idx.change.toFixed(2)} ({isUp ? '+' : ''}
-                                {idx.changePct.toFixed(2)}%)
-                              </span>
-
-                              <span
-                                className={`inline-flex items-center gap-1 font-sans text-[11px] font-medium ${
-                                  momentum.tone === 'up'
-                                    ? 'text-emerald-700 dark:text-emerald-400'
-                                    : momentum.tone === 'down'
-                                    ? 'text-red-600 dark:text-red-400'
-                                    : 'text-slate-500 dark:text-slate-400'
-                                }`}
-                              >
-                                {momentum.tone === 'up' ? (
-                                  <TrendingUp className="w-3.5 h-3.5 shrink-0" />
-                                ) : momentum.tone === 'down' ? (
-                                  <TrendingDown className="w-3.5 h-3.5 shrink-0" />
-                                ) : (
-                                  <Minus className="w-3.5 h-3.5 shrink-0" />
-                                )}
-                                {momentum.label}
-                              </span>
-                            </div>
-                          </div>
-
-                          <div className="flex flex-col items-end justify-between gap-2 shrink-0 w-28">
-                            {coords.length > 1 && (
-                              <svg
-                                viewBox="0 0 108 38"
-                                className="w-28 h-10 overflow-visible"
-                                aria-label={`${idx.label} intraday trend sparkline`}
-                              >
-                                <defs>
-                                  <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-                                    <stop offset="0%" stopColor={strokeColor} stopOpacity="0.22" />
-                                    <stop offset="100%" stopColor={strokeColor} stopOpacity="0.0" />
-                                  </linearGradient>
-                                </defs>
-                                <path d={areaPath} fill={`url(#${gradId})`} />
-                                <polyline
-                                  fill="none"
-                                  stroke={strokeColor}
-                                  strokeWidth="1.85"
-                                  strokeLinecap="round"
-                                  strokeLinejoin="round"
-                                  points={poly}
-                                />
-                                {lastPt && (
-                                  <circle
-                                    cx={lastPt.x}
-                                    cy={lastPt.y}
-                                    r="2.75"
-                                    fill={strokeColor}
-                                  />
-                                )}
-                              </svg>
-                            )}
-                            <div className="w-full space-y-1">
-                              <div
-                                className="w-full h-1 bg-slate-100 dark:bg-slate-800 rounded-sm overflow-hidden"
-                                title={`Day range position: ${rangePosPct.toFixed(0)}%`}
-                              >
-                                <div
-                                  className={`h-full ${
-                                    isUp ? 'bg-emerald-600 dark:bg-emerald-500' : 'bg-red-600 dark:bg-red-500'
-                                  }`}
-                                  style={{ width: `${rangePosPct.toFixed(0)}%` }}
-                                />
-                              </div>
-                              <div className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap text-right">
-                                L {idx.low.toLocaleString('en-IN', { maximumFractionDigits: 0 })} · H{' '}
-                                {idx.high.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </section>
-                )}
-
-                <Nifty500WatchPanel signals={data.intradaySignals || []} />
-
-                {/* Morning Research Brief Summary (below Top Intraday Opportunities) */}
-                <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
-                    <div>
-                      <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                        Morning Research Brief · {user.name} · {data.dataSource}
-                        {data.vixRegime && (
-                          <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                            {' · '}India VIX {data.vixRegime.value.toFixed(2)} (
-                            {data.vixRegime.regime.replace('_', ' ')} ·{' '}
-                            {data.vixRegime.positionSizeMultiplier.toFixed(2)}x Risk)
-                          </span>
-                        )}
-                      </p>
-                      <h2 className="font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100 mt-0.5 text-balance">
-                        {brief
-                          ? brief.headline
-                          : 'Intraday Quantitative Technical Scan Ready'}
-                      </h2>
-                    </div>
-
-                    <div className="flex items-center gap-3 shrink-0">
-                      {brief && (
-                        <span
-                          className={`px-2.5 py-1 text-xs font-mono font-semibold rounded border whitespace-nowrap ${
-                            brief.marketBias === 'BULLISH'
-                              ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/80'
-                              : brief.marketBias === 'BEARISH'
-                              ? 'bg-red-50 dark:bg-red-950/60 text-red-800 dark:text-red-300 border-red-200 dark:border-red-800/80'
-                              : 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800/80'
-                          }`}
-                        >
-                          {brief.marketBias.replace('_', ' ')}
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        onClick={handleRefreshResearch}
-                        disabled={refreshing || data.researchRunning}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-60 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        <RefreshCw
-                          className={`w-3.5 h-3.5 ${
-                            refreshing || data.researchRunning ? 'animate-spin' : ''
-                          }`}
-                        />
-                        <span>
-                          {refreshing || data.researchRunning
-                            ? 'Analyzing...'
-                            : 'Refresh Brief'}
-                        </span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {brief ? (
-                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                      <div className="lg:col-span-7 space-y-3">
-                        <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
-                          {brief.niftyOutlook}
-                        </p>
-                        <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                          <strong className="text-slate-800 dark:text-slate-200">Global & Institutional Cues: </strong>
-                          {brief.globalCues}
-                        </p>
-                        {brief.groundingSources.length > 0 && (
-                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-1 text-xs text-slate-500 dark:text-slate-400">
-                            <span>Sources:</span>
-                            {brief.groundingSources.slice(0, 4).map((src) => (
-                              <a
-                                key={src.uri}
-                                href={src.uri}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline truncate max-w-[180px]"
-                              >
-                                <span className="truncate">{src.title}</span>
-                                <ExternalLink className="w-3 h-3 shrink-0" />
-                              </a>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="lg:col-span-5 lg:border-l lg:border-slate-100 dark:lg:border-slate-800 lg:pl-6 space-y-2.5">
-                        <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                          Key Session Catalysts
-                        </div>
-                        <ul className="space-y-1.5 text-xs text-slate-600 dark:text-slate-400">
-                          {brief.keyCatalysts.map((c, i) => (
-                            <li key={i} className="leading-relaxed">
-                              · {c}
-                            </li>
-                          ))}
-                        </ul>
-                        {brief.volatilityWarning && (
-                          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-start gap-2 text-xs text-amber-800 dark:text-amber-300">
-                            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                            <span>{brief.volatilityWarning}</span>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="space-y-4">
-                      <div className="text-xs text-slate-600 dark:text-slate-400 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                        <span>
-                          {data.researchRunning
-                            ? 'Background Gemini research is synthesizing today’s macro and news catalysts...'
-                            : data.briefError
-                            ? data.briefError
-                            : 'Python quantitative technical signals are active above.'}
-                        </span>
-                      </div>
-
-                      {data.marketNews && data.marketNews.length > 0 && (
-                        <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
-                          <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                            Live Market Headlines
-                          </div>
-                          <ul className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1.5 text-xs text-slate-600 dark:text-slate-400">
-                            {data.marketNews.slice(0, 6).map((item) => (
-                              <li key={item.uri} className="truncate">
-                                <a
-                                  href={item.uri}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1.5 hover:text-blue-700 dark:hover:text-blue-400 hover:underline max-w-full"
-                                >
-                                  <span className="font-medium text-slate-500 dark:text-slate-400 shrink-0">
-                                    {item.source} ·
-                                  </span>
-                                  <span className="truncate">{item.title}</span>
-                                </a>
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* India VIX Advisory & Sector Relative Strength Rotation */}
-                  {(data.vixRegime || (data.sectorRotation && data.sectorRotation.length > 0)) && (
-                    <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
-                      {data.vixRegime && (
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
-                          <div>
-                            <span className="font-semibold text-slate-800 dark:text-slate-200">
-                              Volatility Regime ({data.vixRegime.regime.replace('_', ' ')}):{' '}
-                            </span>
-                            <span>{data.vixRegime.advisory}</span>
-                          </div>
-                          <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
-                            SL Buffer {data.vixRegime.slMultiplier.toFixed(2)}x · Size{' '}
-                            {data.vixRegime.positionSizeMultiplier.toFixed(2)}x · {data.vixRegime.source}
-                          </span>
-                        </div>
-                      )}
-
-                      {data.sectorRotation && data.sectorRotation.length > 0 && (
-                        <div className="space-y-2">
-                          <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                            Sector Relative Strength vs. NIFTY 50
-                          </div>
-                          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
-                            {data.sectorRotation.map((sec) => {
-                              const pos = sec.relativeStrength >= 0;
-                              return (
-                                <div
-                                  key={sec.sector}
-                                  className="border-t border-slate-200 dark:border-slate-800 pt-2 space-y-0.5"
-                                >
-                                  <div className="text-[11px] font-medium text-slate-700 dark:text-slate-300 truncate">
-                                    {sec.sector}
-                                  </div>
-                                  <div
-                                    className={`text-xs font-mono font-semibold tabular-nums ${
-                                      pos
-                                        ? 'text-emerald-700 dark:text-emerald-400'
-                                        : 'text-red-600 dark:text-red-400'
-                                    }`}
-                                  >
-                                    RS {pos ? '+' : ''}
-                                    {sec.relativeStrength.toFixed(2)}%
-                                  </div>
-                                  <div className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                                    {sec.status} ({sec.avgChangePct >= 0 ? '+' : ''}
-                                    {sec.avgChangePct.toFixed(2)}%)
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </section>
-
-                {/* Live Signal Outcome Track Record & Target Hits Preview */}
-                {data.signalTrackRecord && (
-                  <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-4">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
-                      <div>
-                        <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                          Signal Track Record &amp; Target Hit History
-                        </h2>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
-                          Automated intraday outcome ledger tracking Target 1, Target 2, and Stop Loss hits across live &amp; 5-day NSE bars
-                        </p>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums">
-                        <span className="text-slate-600 dark:text-slate-400">
-                          Tracked{' '}
-                          <strong className="text-slate-900 dark:text-slate-100">
-                            {data.signalTrackRecord.summary.totalTracked}
-                          </strong>
-                        </span>
-                        <span className="text-slate-600 dark:text-slate-400">
-                          Target Hits{' '}
-                          <strong className="text-emerald-700 dark:text-emerald-400">
-                            {targetHitTotal}
-                          </strong>
-                        </span>
-                        <span className="text-slate-600 dark:text-slate-400">
-                          Live Win{' '}
-                          <strong className="text-emerald-700 dark:text-emerald-400">
-                            {data.signalTrackRecord.summary.winRatePct !== null
-                              ? `${data.signalTrackRecord.summary.winRatePct.toFixed(1)}%`
-                              : 'Pending'}
-                          </strong>
-                        </span>
-                        <span className="text-slate-600 dark:text-slate-400">
-                          Net R{' '}
-                          <strong
-                            className={
-                              data.signalTrackRecord.summary.netR >= 0
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : 'text-red-600 dark:text-red-400'
-                            }
-                          >
-                            {data.signalTrackRecord.summary.netR >= 0 ? '+' : ''}
-                            {data.signalTrackRecord.summary.netR.toFixed(2)}R
-                          </strong>
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setActiveTab('targets')}
-                          className="font-sans inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                        >
-                          <Target className="w-3.5 h-3.5" />
-                          <span>View Full Target Hit History</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {data.signalTrackRecord.history.length === 0 ? (
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Top daily signals are automatically logged here and resolved against live price ticks.
-                      </p>
-                    ) : (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left text-xs">
-                          <thead>
-                            <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
-                              <th className="py-2 pr-4 font-medium">Date (IST)</th>
-                              <th className="py-2 pr-4 font-medium">Setup</th>
-                              <th className="py-2 pr-4 font-medium text-right">Entry</th>
-                              <th className="py-2 pr-4 font-medium text-right">Target 1</th>
-                              <th className="py-2 pr-4 font-medium text-right">Stop Loss</th>
-                              <th className="py-2 pr-4 font-medium text-right">Backtest Win</th>
-                              <th className="py-2 pr-4 font-medium">Outcome</th>
-                              <th className="py-2 font-medium text-right">Return</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono tabular-nums">
-                            {data.signalTrackRecord.history.slice(0, 10).map((row) => (
-                              <tr key={row.id} className="text-slate-800 dark:text-slate-200">
-                                <td className="py-2.5 pr-4 text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                                  {row.hitTimeIST || row.dateIST}
-                                </td>
-                                <td className="py-2.5 pr-4 font-sans whitespace-nowrap">
-                                  <span className="font-semibold text-slate-900 dark:text-slate-100">{row.symbol}</span>{' '}
-                                  <span
-                                    className={`font-mono text-[11px] font-semibold ${
-                                      row.direction === 'BUY'
-                                        ? 'text-emerald-700 dark:text-emerald-400'
-                                        : 'text-red-600 dark:text-red-400'
-                                    }`}
-                                  >
-                                    {row.direction}
-                                  </span>
-                                </td>
-                                <td className="py-2.5 pr-4 text-right">₹{row.entryPrice.toFixed(2)}</td>
-                                <td className="py-2.5 pr-4 text-right text-emerald-700 dark:text-emerald-400">
-                                  ₹{row.targetPrice1.toFixed(2)}
-                                </td>
-                                <td className="py-2.5 pr-4 text-right text-red-600 dark:text-red-400">
-                                  ₹{row.stopLoss.toFixed(2)}
-                                </td>
-                                <td className="py-2.5 pr-4 text-right text-slate-600 dark:text-slate-400">
-                                  {row.backtestWinRate.toFixed(1)}%
-                                </td>
-                                <td className="py-2.5 pr-4 font-sans whitespace-nowrap">
-                                  {row.status === 'TARGET_HIT' ? (
-                                    <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
-                                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                                      {row.hitLevel === 'TARGET_2' ? 'Target 2 Hit' : 'Target 1 Hit'}
-                                    </span>
-                                  ) : row.status === 'SL_HIT' ? (
-                                    <span className="inline-flex items-center gap-1 text-red-600 dark:text-red-400 font-medium">
-                                      <XCircle className="w-3.5 h-3.5 shrink-0" />
-                                      SL Hit
-                                    </span>
-                                  ) : (
-                                    <span className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-400 font-medium">
-                                      <Clock className="w-3.5 h-3.5 shrink-0" />
-                                      Open
-                                    </span>
-                                  )}
-                                </td>
-                                <td
-                                  className={`py-2.5 text-right font-semibold ${
-                                    row.returnR === null
-                                      ? 'text-slate-400 dark:text-slate-500'
-                                      : row.returnR >= 0
-                                      ? 'text-emerald-700 dark:text-emerald-400'
-                                      : 'text-red-600 dark:text-red-400'
-                                  }`}
-                                >
-                                  {row.returnR !== null
-                                    ? `${row.returnR >= 0 ? '+' : ''}${row.returnR.toFixed(2)}R`
-                                    : '—'}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </section>
-                )}
-              </div>
+              <Nifty500WatchPanel
+                signals={data.intradaySignals || []}
+                availability={data.signalAvailability || 'WAITING'}
+                marketClosed={Boolean(data.marketClosed) || !marketWeekendStatus.isLive}
+                onHistory={() => setActiveTab('targets')}
+                onRefresh={loadDashboard}
+                onPaperTrade={(symbol) => openPaperTradeFor(symbol, 'STOCK')}
+                onAlert={openAlertSetupFor}
+              />
             )}
 
             {activeTab === 'indices' && (
