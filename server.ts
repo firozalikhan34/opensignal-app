@@ -292,6 +292,14 @@ let indicesInFlight: Promise<IndicesAnalysisOutput> | null = null;
 
 let cachedNews: MarketNewsItem[] = [];
 let cachedBrief: MorningBrief | null = null;
+let reviewedSetups = new Set<string>();
+let reviewedAt = 0;
+function setupReviewKey(s: PythonSignalItem): string {
+  return JSON.stringify([s.symbol.toUpperCase(), s.direction, s.entryPrice, s.targetPrice1, s.targetPrice2, s.stopLoss, s.candleAt ?? null]);
+}
+function reviewIsFresh(): boolean {
+  return reviewedAt > 0 && Date.now() >= reviewedAt && Date.now() - reviewedAt < 10 * 60_000;
+}
 let cachedBriefError: string | null = null;
 let geminiCooldownUntil = 0;
 let researchInFlight: Promise<void> | null = null;
@@ -791,6 +799,7 @@ function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
   const quantRejects = market.quantRejections || [];
   const totalScanned = market.totalScanned || market.quotes.length;
   const brief = cachedBrief;
+  const matchesReview = (s: PythonSignalItem) => reviewIsFresh() && reviewedSetups.has(setupReviewKey(s));
 
   if (isHighVolatilityMarket(market.vixRegime)) {
     const vixVal = Number(market.vixRegime?.value || 0);
@@ -824,7 +833,7 @@ function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
     const approvedRaw = brief.standAside
       ? []
       : shortlist
-          .filter((s) => approvedMap.has(s.symbol.toUpperCase()))
+          .filter((s) => approvedMap.has(s.symbol.toUpperCase()) && matchesReview(s))
           .map((s) => {
             const info = approvedMap.get(s.symbol.toUpperCase())!;
             return {
@@ -840,7 +849,7 @@ function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
 
     const aiRejections: QuantRejectionOutput[] = [];
     for (const s of shortlist) {
-      if (approvedMap.has(s.symbol.toUpperCase()) && !brief.standAside) continue;
+      if (approvedMap.has(s.symbol.toUpperCase()) && !brief.standAside && matchesReview(s)) continue;
       const rInfo = aiRejectMap.get(s.symbol.toUpperCase());
       aiRejections.push({
         symbol: s.symbol,
@@ -852,7 +861,7 @@ function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
         gatesPassed: Number(s.gatesPassed || 0),
         stage: 'AI_COMMITTEE',
         reason:
-          rInfo?.reason ||
+          !matchesReview(s) ? 'Fresh AI review required for this setup' : rInfo?.reason ||
           (brief.standAside
             ? 'AI Committee advised Stand Aside for capital protection'
             : 'Vetoed by AI Trade Committee after risk/event review'),
@@ -861,7 +870,7 @@ function buildQualityFilteredMarketView(market: PythonAnalysisOutput) {
 
     const rejectedSetups = [...aiRejections, ...quantRejects];
     const verdict =
-      brief.committeeVerdict ||
+      (reviewIsFresh() && shortlist.every(matchesReview) ? brief.committeeVerdict : null) ||
       (lockedApproved.length > 0
         ? `${lockedApproved.length} high-conviction setup${
             lockedApproved.length === 1 ? '' : 's'
@@ -1367,6 +1376,8 @@ async function runBackgroundResearchPipeline(forceMarket = false, manualTrigger 
         getLockedSignalsForScope('intraday_aplus').map((x) => x.symbol)
       );
 
+      const reviewStartedAt = Date.now();
+      const reviewKeys = new Set(shortlist.map(setupReviewKey));
       const { brief, error, isRateLimited } = await generateMorningResearch(
         shortlist.map((s) => ({
           symbol: s.symbol,
@@ -1419,6 +1430,8 @@ async function runBackgroundResearchPipeline(forceMarket = false, manualTrigger 
 
       if (brief) {
         cachedBrief = brief;
+        reviewedSetups = reviewKeys;
+        reviewedAt = reviewStartedAt;
         cachedBriefError = null;
         geminiCooldownUntil = 0;
         const filtered = buildQualityFilteredMarketView(market);
@@ -2344,7 +2357,7 @@ async function startServer() {
       if (!cachedMsc && !mscInFlight) {
         void getFreshMscAnalysis(false).catch(() => undefined);
       }
-      if (!cachedBrief && !researchInFlight && Date.now() >= geminiCooldownUntil) {
+      if ((!cachedBrief || !reviewIsFresh()) && !researchInFlight && Date.now() >= geminiCooldownUntil) {
         void runBackgroundResearchPipeline(false, false);
       }
       const filtered = buildQualityFilteredMarketView(market);
